@@ -40,13 +40,16 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Prepare signing keystore if secrets are configured
-        if: ${{ secrets.SIGNING_KEY_BASE64 != '' }}
         env:
           SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
         run: |
-          KEYSTORE_PATH="${{ runner.temp }}/release.keystore"
-          echo "$SIGNING_KEY_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-          echo "SIGNING_STORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          if [ -n "$SIGNING_KEY_BASE64" ]; then
+            KEYSTORE_PATH="${{ runner.temp }}/release.keystore"
+            printf '%s' "$SIGNING_KEY_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            echo "SIGNING_STORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          else
+            echo "SIGNING_KEY_BASE64 not set, falling back to debug signing"
+          fi
 
       - name: Build release APK
         env:

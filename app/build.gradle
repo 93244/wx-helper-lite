@@ -1,0 +1,75 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.wxhelper.lite'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.wxhelper.lite"
+        minSdk 27
+        targetSdk 35
+        versionCode 1
+        versionName "1.0.0"
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        release {
+            def storePath = System.getenv("SIGNING_STORE_FILE")
+            def storePass = System.getenv("SIGNING_STORE_PASSWORD")
+            def aliasName = System.getenv("SIGNING_KEY_ALIAS")
+            def aliasPass = System.getenv("SIGNING_KEY_PASSWORD")
+            if (storePath && storePass && aliasName && aliasPass) {
+                storeFile file(storePath)
+                storePassword storePass
+                keyAlias aliasName
+                keyPassword aliasPass
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            def releaseCfg = signingConfigs.findByName("release")
+            if (releaseCfg != null && releaseCfg.storeFile != null && releaseCfg.storeFile.exists()) {
+                signingConfig releaseCfg
+            } else {
+                signingConfig signingConfigs.debug
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+        resources {
+            excludes += [
+                'META-INF/*.kotlin_module',
+                'DebugProbesKt.bin',
+                'kotlin/**',
+                'META-INF/LICENSE*',
+                'META-INF/NOTICE*'
+            ]
+        }
+    }
+}
+
+dependencies {
+    compileOnly 'io.github.libxposed:api:102.0.0'
+    compileOnly 'org.jetbrains.kotlin:kotlin-stdlib:1.5.0'
+    implementation 'org.luckypray:dexkit:2.3.1'
+}

@@ -1,0 +1,21 @@
+# Gradle / Build
+.gradle/
+build/
+app/build/
+captures/
+
+# Local SDK / IDE
+local.properties
+.idea/
+*.iml
+.cxx/
+.externalNativeBuild/
+
+# Android packages
+*.apk
+*.aab
+*.ap_
+
+# OS junk
+.DS_Store
+Thumbs.db

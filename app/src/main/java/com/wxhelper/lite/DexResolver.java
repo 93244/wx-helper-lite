@@ -5,14 +5,18 @@ import android.util.Log;
 import org.luckypray.dexkit.DexKitBridge;
 import org.luckypray.dexkit.query.FindField;
 import org.luckypray.dexkit.query.FindMethod;
+import org.luckypray.dexkit.query.enums.MatchType;
+import org.luckypray.dexkit.query.enums.StringMatchType;
 import org.luckypray.dexkit.query.matchers.FieldMatcher;
 import org.luckypray.dexkit.query.matchers.MethodMatcher;
+import org.luckypray.dexkit.query.matchers.MethodsMatcher;
 import org.luckypray.dexkit.result.FieldDataList;
 import org.luckypray.dexkit.result.MethodData;
 import org.luckypray.dexkit.result.MethodDataList;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.Arrays;
 
 import io.github.libxposed.api.XposedModule;
@@ -315,6 +319,282 @@ final class DexResolver implements AutoCloseable {
         if (expected == long.class && candidate == Long.class) return true;
         if (expected == boolean.class && candidate == Boolean.class) return true;
         return false;
+    }
+
+    Method findMethodByStringContains(String... anchors) {
+        if (anchors == null || anchors.length == 0 || !hasNonEmptyString(anchors)) {
+            return null;
+        }
+        String cacheKey = "m_cnt:" + joinAnchors(anchors);
+        DexCacheStore.MethodEntry cached = DexCacheStore.lookupMethod(cacheKey, classLoader);
+        if (cached.cached) {
+            return cached.method;
+        }
+        DexCacheStore.recordMiss();
+        DexKitBridge b = ensureBridge();
+        if (b == null) {
+            return null;
+        }
+        try {
+            MethodMatcher matcher = MethodMatcher.create();
+            for (String anchor : anchors) {
+                if (anchor != null && !anchor.isEmpty()) {
+                    matcher.addUsingString(anchor, StringMatchType.Contains);
+                }
+            }
+            MethodDataList results = b.findMethod(FindMethod.create().matcher(matcher));
+            Method fallback = null;
+            for (MethodData data : results) {
+                if (!data.isMethod()) {
+                    continue;
+                }
+                Method method = data.getMethodInstance(classLoader);
+                if (!method.isBridge() && !method.isSynthetic()) {
+                    method.setAccessible(true);
+                    DexCacheStore.putMethod(cacheKey, method);
+                    return method;
+                }
+                if (fallback == null) {
+                    fallback = method;
+                }
+            }
+            if (fallback != null) {
+                fallback.setAccessible(true);
+                DexCacheStore.putMethod(cacheKey, fallback);
+                return fallback;
+            }
+            DexCacheStore.putMethodMiss(cacheKey);
+        } catch (Throwable t) {
+            lastError = "findMethodByStringContains: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+            module.log(Log.ERROR, TAG, "findMethodByStringContains failed", t);
+        }
+        return null;
+    }
+
+    Method findMethodByInvokeNames(
+            String searchPackage,
+            boolean preferStatic,
+            Class<?> returnType,
+            Class<?>[] paramTypes,
+            String... invokeNames) {
+        if (invokeNames == null || invokeNames.length == 0 || !hasNonEmptyString(invokeNames)) {
+            return null;
+        }
+        String cacheKey = "m_inv:"
+                + (searchPackage != null ? searchPackage : "") + "|"
+                + preferStatic + "|"
+                + (returnType != null ? returnType.getName() : "") + "|"
+                + joinClassNames(paramTypes) + "|"
+                + joinAnchors(invokeNames);
+        DexCacheStore.MethodEntry cached = DexCacheStore.lookupMethod(cacheKey, classLoader);
+        if (cached.cached) {
+            return cached.method;
+        }
+        DexCacheStore.recordMiss();
+        DexKitBridge b = ensureBridge();
+        if (b == null) {
+            return null;
+        }
+        try {
+            MethodMatcher matcher = MethodMatcher.create();
+            if (returnType != null) {
+                matcher.returnType(returnType);
+            }
+            if (paramTypes != null) {
+                if (hasAllNonNullParams(paramTypes)) {
+                    for (Class<?> pt : paramTypes) {
+                        matcher.addParamType(pt);
+                    }
+                }
+                matcher.paramCount(paramTypes.length);
+            }
+            MethodsMatcher invokes = MethodsMatcher.create().matchType(MatchType.Contains);
+            for (String inv : invokeNames) {
+                if (inv != null && !inv.isEmpty()) {
+                    invokes.add(MethodMatcher.create().name(inv));
+                }
+            }
+            matcher.invokeMethods(invokes);
+
+            FindMethod query = FindMethod.create().matcher(matcher);
+            if (searchPackage != null && !searchPackage.isEmpty()) {
+                query.searchPackages(searchPackage);
+            }
+            MethodDataList results = b.findMethod(query);
+            Method fallback = null;
+            for (MethodData data : results) {
+                if (!data.isMethod()) {
+                    continue;
+                }
+                Method method = data.getMethodInstance(classLoader);
+                if (returnType != null && !returnType.equals(method.getReturnType())) {
+                    continue;
+                }
+                if (paramTypes != null && !matchesParamArray(method.getParameterTypes(), paramTypes)) {
+                    continue;
+                }
+                boolean isStatic = Modifier.isStatic(method.getModifiers());
+                boolean nonBridge = !method.isBridge() && !method.isSynthetic();
+                if ((!preferStatic || isStatic) && nonBridge) {
+                    method.setAccessible(true);
+                    DexCacheStore.putMethod(cacheKey, method);
+                    return method;
+                }
+                if (fallback == null || (preferStatic && isStatic && !Modifier.isStatic(fallback.getModifiers()))) {
+                    fallback = method;
+                }
+            }
+            if (fallback != null) {
+                fallback.setAccessible(true);
+                DexCacheStore.putMethod(cacheKey, fallback);
+                return fallback;
+            }
+            DexCacheStore.putMethodMiss(cacheKey);
+        } catch (Throwable t) {
+            lastError = "findMethodByInvokeNames: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+            module.log(Log.ERROR, TAG, "findMethodByInvokeNames failed", t);
+        }
+        return null;
+    }
+
+    Method findMethodByStringsAndShape(
+            StringMatchType matchType,
+            boolean requireStatic,
+            Class<?> returnType,
+            Class<?>[] exactParams,
+            int exactParamCount,
+            String... anchors) {
+        if (anchors == null || anchors.length == 0 || !hasNonEmptyString(anchors)) {
+            return null;
+        }
+        StringMatchType effMatch = matchType != null ? matchType : StringMatchType.Contains;
+        String cacheKey = "m_ms:" + effMatch.name() + "|"
+                + requireStatic + "|"
+                + (returnType != null ? returnType.getName() : "") + "|"
+                + joinClassNames(exactParams) + "|"
+                + exactParamCount + "|"
+                + joinAnchors(anchors);
+        DexCacheStore.MethodEntry cached = DexCacheStore.lookupMethod(cacheKey, classLoader);
+        if (cached.cached) {
+            return cached.method;
+        }
+        DexCacheStore.recordMiss();
+        DexKitBridge b = ensureBridge();
+        if (b == null) {
+            return null;
+        }
+        try {
+            MethodMatcher matcher = MethodMatcher.create();
+            for (String anchor : anchors) {
+                if (anchor != null && !anchor.isEmpty()) {
+                    matcher.addUsingString(anchor, effMatch);
+                }
+            }
+            if (returnType != null) {
+                matcher.returnType(returnType);
+            }
+            if (exactParams != null) {
+                if (hasAllNonNullParams(exactParams)) {
+                    for (Class<?> pt : exactParams) {
+                        matcher.addParamType(pt);
+                    }
+                }
+                matcher.paramCount(exactParams.length);
+            } else if (exactParamCount >= 0) {
+                matcher.paramCount(exactParamCount);
+            }
+            MethodDataList results = b.findMethod(FindMethod.create().matcher(matcher));
+            Method fallback = null;
+            for (MethodData data : results) {
+                if (!data.isMethod()) {
+                    continue;
+                }
+                Method method = data.getMethodInstance(classLoader);
+                if (requireStatic && !Modifier.isStatic(method.getModifiers())) {
+                    continue;
+                }
+                if (returnType != null && !returnType.equals(method.getReturnType())) {
+                    continue;
+                }
+                if (exactParamCount >= 0 && method.getParameterTypes().length != exactParamCount) {
+                    continue;
+                }
+                if (exactParams != null && !matchesParamArray(method.getParameterTypes(), exactParams)) {
+                    continue;
+                }
+                if (!method.isBridge() && !method.isSynthetic()) {
+                    method.setAccessible(true);
+                    DexCacheStore.putMethod(cacheKey, method);
+                    return method;
+                }
+                if (fallback == null) {
+                    fallback = method;
+                }
+            }
+            if (fallback != null) {
+                fallback.setAccessible(true);
+                DexCacheStore.putMethod(cacheKey, fallback);
+                return fallback;
+            }
+            DexCacheStore.putMethodMiss(cacheKey);
+        } catch (Throwable t) {
+            lastError = "findMethodByStringsAndShape: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+            module.log(Log.ERROR, TAG, "findMethodByStringsAndShape failed", t);
+        }
+        return null;
+    }
+
+    private static boolean hasNonEmptyString(String... items) {
+        if (items == null) {
+            return false;
+        }
+        for (String s : items) {
+            if (s != null && !s.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasAllNonNullParams(Class<?>[] paramTypes) {
+        if (paramTypes == null) {
+            return true;
+        }
+        for (Class<?> pt : paramTypes) {
+            if (pt == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean matchesParamArray(Class<?>[] actual, Class<?>[] expected) {
+        if (expected == null) {
+            return true;
+        }
+        if (actual == null || actual.length != expected.length) {
+            return false;
+        }
+        for (int i = 0; i < expected.length; i++) {
+            if (expected[i] != null && !expected[i].equals(actual[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String joinClassNames(Class<?>[] classes) {
+        if (classes == null) {
+            return "null";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < classes.length; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(classes[i] != null ? classes[i].getName() : "*");
+        }
+        return sb.toString();
     }
 
     private static String joinAnchors(String... anchors) {

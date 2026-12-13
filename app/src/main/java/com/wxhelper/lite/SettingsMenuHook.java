@@ -71,13 +71,24 @@ final class SettingsMenuHook {
         String getDexCacheDiag();
         String getStatusSummary();
         String getSanitizedDiagSummary();
+        boolean isVoiceForwardEnabled();
+        void setVoiceForwardEnabled(Context context, boolean enabled);
+        boolean isDiceRpsEnabled();
+        void setDiceRpsEnabled(Context context, boolean enabled);
+        int getDiceRpsMode();
+        void setDiceRpsMode(Context context, int mode);
+        int getPresetDice();
+        void setPresetDice(Context context, int value);
+        int getPresetRps();
+        void setPresetRps(Context context, int value);
+        String getDiceRpsCompactSummary();
         boolean retryInstall(Application app);
     }
 
     private static final String TAG = "WxHelperLite";
     private static final int MENU_ID = 0x574C01;
     private static final String MENU_TITLE = "微信助手 Lite";
-    private static final String VERSION_LABEL = "v1.0.0";
+    private static final String VERSION_LABEL = "v1.1.0";
     private static final String ENTRY_TAG = "wx_helper_lite_settings_entry";
 
     private static final String CLS_BASE_SETTING_PREF_UI =
@@ -742,6 +753,44 @@ final class SettingsMenuHook {
                     purifyCountTv.setText("已隐藏 " + callback.getHiddenChatMenuTitles().size() + " 项");
                 }));
         featureCard.addView(configRow);
+        featureCard.addView(createHairline(activity, dividerColor, density));
+
+        featureCard.addView(createSwitchRow(
+                activity,
+                "语音转发",
+                "长按语音消息新增「转发语音」，支持原生发给好友/群聊",
+                callback.isVoiceForwardEnabled(),
+                checked -> callback.setVoiceForwardEnabled(activity, checked)));
+        featureCard.addView(createHairline(activity, dividerColor, density));
+
+        TextView diceRpsSummaryTv = new TextView(activity);
+        diceRpsSummaryTv.setMaxWidth(Math.round(145f * density));
+        diceRpsSummaryTv.setSingleLine(true);
+        diceRpsSummaryTv.setEllipsize(TextUtils.TruncateAt.END);
+
+        SwitchRowHolder diceRpsHolder = createSwitchRowWithRef(
+                activity,
+                "骰子 / 猜拳自定义",
+                "支持发送时弹窗现选或固定预设点数/手势",
+                callback.isDiceRpsEnabled(),
+                checked -> {
+                    callback.setDiceRpsEnabled(activity, checked);
+                    diceRpsSummaryTv.setText(callback.getDiceRpsCompactSummary());
+                });
+        featureCard.addView(diceRpsHolder.rowView);
+        featureCard.addView(createHairline(activity, dividerColor, density));
+
+        View diceConfigRow = createConfigSubRow(
+                activity,
+                "自定义模式与预设",
+                diceRpsSummaryTv,
+                callback.getDiceRpsCompactSummary(),
+                "配置 ›",
+                () -> showDiceRpsSettingsDialog(activity, callback, () -> {
+                    diceRpsHolder.switchView.setChecked(callback.isDiceRpsEnabled());
+                    diceRpsSummaryTv.setText(callback.getDiceRpsCompactSummary());
+                }));
+        featureCard.addView(diceConfigRow);
 
         scrollView.addView(featureCard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1234,6 +1283,284 @@ final class SettingsMenuHook {
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    private void showDiceRpsSettingsDialog(Activity activity, Callback callback, Runnable onSaved) {
+        if (activity == null || activity.isFinishing()) {
+            return;
+        }
+        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        float density = dm.density;
+        boolean isNight = isNightMode(activity);
+
+        int outerBg = isNight ? 0xFF232325 : 0xFFFFFFFF;
+        int cardBg = isNight ? 0xFF2D2F34 : 0xFFF7F8FA;
+        int cardBorder = isNight ? 0xFF3C3F46 : 0xFFEAECEF;
+        int titleColor = isNight ? 0xFFF2F2F2 : 0xFF181818;
+        int subtitleColor = isNight ? 0xFF8E929B : 0xFF8A8F99;
+        int secondaryBg = isNight ? 0xFF313339 : 0xFFF2F3F5;
+        int secondaryPressed = isNight ? 0xFF3C3E45 : 0xFFE6E8EC;
+        int secondaryText = isNight ? 0xFFE0E2E6 : 0xFF33363B;
+        int activeBg = isNight ? 0xFF183626 : 0xFFE8F8EF;
+        int activeBorder = isNight ? 0xFF36D983 : 0xFF07C160;
+        int activeText = isNight ? 0xFF36D983 : 0xFF07C160;
+
+        int pad20 = Math.round(20f * density);
+        int pad18 = Math.round(18f * density);
+        int radius22 = Math.round(22f * density);
+        int radius16 = Math.round(16f * density);
+        int radius12 = Math.round(12f * density);
+        int radius20 = Math.round(20f * density);
+        int stroke1 = Math.max(1, Math.round(density));
+
+        final int[] modeHolder = new int[] { callback.getDiceRpsMode() };
+        final int[] diceHolder = new int[] { callback.getPresetDice() };
+        final int[] rpsHolder = new int[] { callback.getPresetRps() };
+
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.setCancelable(true);
+
+        LinearLayout outerCard = new LinearLayout(activity);
+        outerCard.setOrientation(LinearLayout.VERTICAL);
+        outerCard.setPadding(pad20, pad18, pad20, pad20);
+        outerCard.setBackground(createRoundRectDrawable(outerBg, radius22));
+
+        TextView titleTv = new TextView(activity);
+        titleTv.setText("骰子 / 猜拳自定义");
+        titleTv.setTextSize(18f);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setTextColor(titleColor);
+        outerCard.addView(titleTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView subTv = new TextView(activity);
+        subTv.setText("推荐「发送时弹窗现选」，点击表情时自由决定结果；也可设为固定预设值直接发出");
+        subTv.setTextSize(12f);
+        subTv.setTextColor(subtitleColor);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = Math.round(4f * density);
+        subLp.bottomMargin = Math.round(12f * density);
+        outerCard.addView(subTv, subLp);
+
+        LinearLayout contentCard = new LinearLayout(activity);
+        contentCard.setOrientation(LinearLayout.VERTICAL);
+        contentCard.setPadding(Math.round(14f * density), Math.round(12f * density),
+                Math.round(14f * density), Math.round(14f * density));
+        contentCard.setBackground(createRoundBorderDrawable(cardBg, cardBorder, stroke1, radius16));
+
+        TextView modeLabel = new TextView(activity);
+        modeLabel.setText("生效方式");
+        modeLabel.setTextSize(13.5f);
+        modeLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        modeLabel.setTextColor(titleColor);
+        contentCard.addView(modeLabel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout modeRow = new LinearLayout(activity);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams modeRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        modeRowLp.topMargin = Math.round(8f * density);
+        modeRowLp.bottomMargin = Math.round(14f * density);
+
+        final TextView[] modeBtns = new TextView[2];
+        String[] modeNames = new String[] { "发送时弹窗现选", "固定预设值" };
+        int[] modeVals = new int[] { DiceRpsHook.MODE_DIALOG, DiceRpsHook.MODE_PRESET };
+        for (int i = 0; i < 2; i++) {
+            TextView btn = new TextView(activity);
+            btn.setText(modeNames[i]);
+            btn.setTextSize(13f);
+            btn.setTypeface(Typeface.DEFAULT_BOLD);
+            btn.setGravity(Gravity.CENTER);
+            btn.setPadding(Math.round(10f * density), Math.round(9f * density),
+                    Math.round(10f * density), Math.round(9f * density));
+            btn.setClickable(true);
+            btn.setFocusable(true);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i == 0) {
+                lp.rightMargin = Math.round(8f * density);
+            }
+            modeBtns[i] = btn;
+            modeRow.addView(btn, lp);
+        }
+        contentCard.addView(modeRow, modeRowLp);
+
+        TextView diceLabel = new TextView(activity);
+        diceLabel.setText("固定预设 · 骰子点数");
+        diceLabel.setTextSize(13.5f);
+        diceLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        diceLabel.setTextColor(titleColor);
+        contentCard.addView(diceLabel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout diceRow = new LinearLayout(activity);
+        diceRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams diceRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        diceRowLp.topMargin = Math.round(8f * density);
+        diceRowLp.bottomMargin = Math.round(14f * density);
+
+        final TextView[] diceBtns = new TextView[6];
+        for (int i = 0; i < 6; i++) {
+            TextView btn = new TextView(activity);
+            btn.setText((i + 1) + "点");
+            btn.setTextSize(12.5f);
+            btn.setTypeface(Typeface.DEFAULT_BOLD);
+            btn.setGravity(Gravity.CENTER);
+            btn.setPadding(0, Math.round(8f * density), 0, Math.round(8f * density));
+            btn.setClickable(true);
+            btn.setFocusable(true);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i < 5) {
+                lp.rightMargin = Math.round(5f * density);
+            }
+            diceBtns[i] = btn;
+            diceRow.addView(btn, lp);
+        }
+        contentCard.addView(diceRow, diceRowLp);
+
+        TextView rpsLabel = new TextView(activity);
+        rpsLabel.setText("固定预设 · 猜拳手势");
+        rpsLabel.setTextSize(13.5f);
+        rpsLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        rpsLabel.setTextColor(titleColor);
+        contentCard.addView(rpsLabel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout rpsRow = new LinearLayout(activity);
+        rpsRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rpsRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rpsRowLp.topMargin = Math.round(8f * density);
+
+        final TextView[] rpsBtns = new TextView[3];
+        String[] rpsTitles = new String[] { "✌️ 剪刀", "✊ 石头", "🖐️ 布" };
+        for (int i = 0; i < 3; i++) {
+            TextView btn = new TextView(activity);
+            btn.setText(rpsTitles[i]);
+            btn.setTextSize(13f);
+            btn.setTypeface(Typeface.DEFAULT_BOLD);
+            btn.setGravity(Gravity.CENTER);
+            btn.setPadding(0, Math.round(8f * density), 0, Math.round(8f * density));
+            btn.setClickable(true);
+            btn.setFocusable(true);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i < 2) {
+                lp.rightMargin = Math.round(8f * density);
+            }
+            rpsBtns[i] = btn;
+            rpsRow.addView(btn, lp);
+        }
+        contentCard.addView(rpsRow, rpsRowLp);
+
+        Runnable refreshSelection = () -> {
+            for (int i = 0; i < 2; i++) {
+                boolean selected = modeHolder[0] == modeVals[i];
+                modeBtns[i].setTextColor(selected ? activeText : secondaryText);
+                modeBtns[i].setBackground(selected
+                        ? createRoundBorderDrawable(activeBg, activeBorder, stroke1, radius12)
+                        : createRoundRectDrawable(secondaryBg, radius12));
+            }
+            for (int i = 0; i < 6; i++) {
+                boolean selected = diceHolder[0] == i;
+                diceBtns[i].setTextColor(selected ? activeText : secondaryText);
+                diceBtns[i].setBackground(selected
+                        ? createRoundBorderDrawable(activeBg, activeBorder, stroke1, radius12)
+                        : createRoundRectDrawable(secondaryBg, radius12));
+            }
+            for (int i = 0; i < 3; i++) {
+                boolean selected = rpsHolder[0] == i;
+                rpsBtns[i].setTextColor(selected ? activeText : secondaryText);
+                rpsBtns[i].setBackground(selected
+                        ? createRoundBorderDrawable(activeBg, activeBorder, stroke1, radius12)
+                        : createRoundRectDrawable(secondaryBg, radius12));
+            }
+        };
+
+        for (int i = 0; i < 2; i++) {
+            final int val = modeVals[i];
+            modeBtns[i].setOnClickListener(v -> {
+                modeHolder[0] = val;
+                refreshSelection.run();
+            });
+        }
+        for (int i = 0; i < 6; i++) {
+            final int val = i;
+            diceBtns[i].setOnClickListener(v -> {
+                diceHolder[0] = val;
+                refreshSelection.run();
+            });
+        }
+        for (int i = 0; i < 3; i++) {
+            final int val = i;
+            rpsBtns[i].setOnClickListener(v -> {
+                rpsHolder[0] = val;
+                refreshSelection.run();
+            });
+        }
+        refreshSelection.run();
+
+        outerCard.addView(contentCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout btnRow = new LinearLayout(activity);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnRowLp.topMargin = Math.round(14f * density);
+
+        int btnH = Math.round(42f * density);
+        TextView cancelBtn = new TextView(activity);
+        cancelBtn.setText("取消");
+        cancelBtn.setTextSize(14f);
+        cancelBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        cancelBtn.setTextColor(secondaryText);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setClickable(true);
+        cancelBtn.setFocusable(true);
+        cancelBtn.setBackground(createPillSelector(secondaryBg, secondaryPressed, radius20));
+        cancelBtn.setOnClickListener(v -> dialog.dismiss());
+        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(0, btnH, 1f);
+        cancelLp.rightMargin = Math.round(10f * density);
+        btnRow.addView(cancelBtn, cancelLp);
+
+        TextView saveBtn = new TextView(activity);
+        saveBtn.setText("保存并启用");
+        saveBtn.setTextSize(14.5f);
+        saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        saveBtn.setTextColor(Color.WHITE);
+        saveBtn.setGravity(Gravity.CENTER);
+        saveBtn.setClickable(true);
+        saveBtn.setFocusable(true);
+        saveBtn.setBackground(createPillSelector(0xFF07C160, 0xFF06AD56, radius20));
+        saveBtn.setOnClickListener(v -> {
+            callback.setDiceRpsMode(activity, modeHolder[0]);
+            callback.setPresetDice(activity, diceHolder[0]);
+            callback.setPresetRps(activity, rpsHolder[0]);
+            if (!callback.isDiceRpsEnabled()) {
+                callback.setDiceRpsEnabled(activity, true);
+            }
+            if (onSaved != null) {
+                onSaved.run();
+            }
+            dialog.dismiss();
+            Toast.makeText(activity, "已保存骰子/猜拳配置", Toast.LENGTH_SHORT).show();
+        });
+        btnRow.addView(saveBtn, new LinearLayout.LayoutParams(0, btnH, 1.2f));
+        outerCard.addView(btnRow, btnRowLp);
+
+        dialog.setContentView(outerCard);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int dialogWidth = Math.min(Math.round(dm.widthPixels * 0.90f), Math.round(396f * density));
+            window.setLayout(dialogWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
+            window.setGravity(Gravity.CENTER);
+        }
+        dialog.show();
     }
 
     private void showDetailedStatusDialog(Activity activity, Callback callback) {

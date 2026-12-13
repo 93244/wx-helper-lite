@@ -33,11 +33,18 @@ public class WxHelperLiteModule extends XposedModule {
     private static final String KEY_VIDEO_FORWARD_ENABLED = "sns_video_forward_enabled";
     private static final String KEY_MENU_PURIFY_ENABLED = "chat_menu_purify_enabled";
     private static final String KEY_HIDDEN_MENU_TITLES = "chat_menu_hidden_titles";
+    private static final String KEY_VOICE_FORWARD_ENABLED = "voice_forward_enabled";
+    private static final String KEY_DICE_RPS_ENABLED = "dice_rps_enabled";
+    private static final String KEY_DICE_RPS_MODE = "dice_rps_mode";
+    private static final String KEY_DICE_VALUE = "dice_value";
+    private static final String KEY_RPS_VALUE = "rps_value";
     private static final String ACTION_TOGGLE_CHANGED = "com.wxhelper.lite.ACTION_TOGGLE_CHANGED";
 
     private final AntiRevokeHook antiRevokeHook = new AntiRevokeHook();
     private final SnsLongScreenshotHook snsLongShotHook = new SnsLongScreenshotHook();
     private final ChatMenuPurifyHook chatMenuPurifyHook = new ChatMenuPurifyHook();
+    private final VoiceForwardHook voiceForwardHook = new VoiceForwardHook(antiRevokeHook);
+    private final DiceRpsHook diceRpsHook = new DiceRpsHook();
     private final SettingsMenuHook settingsMenuHook = new SettingsMenuHook();
     private final AtomicBoolean installed = new AtomicBoolean(false);
     private final AtomicBoolean installInProgress = new AtomicBoolean(false);
@@ -137,6 +144,66 @@ public class WxHelperLiteModule extends XposedModule {
         }
 
         @Override
+        public boolean isVoiceForwardEnabled() {
+            return voiceForwardHook.isEnabled();
+        }
+
+        @Override
+        public void setVoiceForwardEnabled(Context context, boolean enabled) {
+            voiceForwardHook.setEnabled(enabled);
+            persistBooleanPref(context, KEY_VOICE_FORWARD_ENABLED, enabled);
+        }
+
+        @Override
+        public boolean isDiceRpsEnabled() {
+            return diceRpsHook.isEnabled();
+        }
+
+        @Override
+        public void setDiceRpsEnabled(Context context, boolean enabled) {
+            diceRpsHook.setEnabled(enabled);
+            persistBooleanPref(context, KEY_DICE_RPS_ENABLED, enabled);
+        }
+
+        @Override
+        public int getDiceRpsMode() {
+            return diceRpsHook.getMode();
+        }
+
+        @Override
+        public void setDiceRpsMode(Context context, int mode) {
+            diceRpsHook.setMode(mode);
+            persistIntPref(context, KEY_DICE_RPS_MODE, diceRpsHook.getMode());
+        }
+
+        @Override
+        public int getPresetDice() {
+            return diceRpsHook.getPresetDice();
+        }
+
+        @Override
+        public void setPresetDice(Context context, int value) {
+            diceRpsHook.setPresetDice(value);
+            persistIntPref(context, KEY_DICE_VALUE, diceRpsHook.getPresetDice());
+        }
+
+        @Override
+        public int getPresetRps() {
+            return diceRpsHook.getPresetRps();
+        }
+
+        @Override
+        public void setPresetRps(Context context, int value) {
+            diceRpsHook.setPresetRps(value);
+            persistIntPref(context, KEY_RPS_VALUE, diceRpsHook.getPresetRps());
+        }
+
+        @Override
+        public String getDiceRpsCompactSummary() {
+            return diceRpsHook.getCompactSummary();
+        }
+
+        @Override
         public String getDexCacheDiag() {
             return DexCacheStore.getDiagSummary();
         }
@@ -145,18 +212,22 @@ public class WxHelperLiteModule extends XposedModule {
         public String getStatusSummary() {
             return antiRevokeHook.getStatusSummary()
                     + "\n" + snsLongShotHook.getStatusSummary()
-                    + "\n" + chatMenuPurifyHook.getStatusSummary();
+                    + "\n" + chatMenuPurifyHook.getStatusSummary()
+                    + "\n" + voiceForwardHook.getStatusSummary()
+                    + "\n" + diceRpsHook.getStatusSummary();
         }
 
         @Override
         public String getSanitizedDiagSummary() {
-            return "模块版本：1.0.0 (libxposed API 102)\n"
+            return "模块版本：1.1.0 (libxposed API 102)\n"
                     + "当前进程：" + processName + "\n"
                     + "微信版本：" + weChatVersionDesc + "\n"
                     + "DexKit 缓存：" + DexCacheStore.getDiagSummary() + "\n\n"
                     + antiRevokeHook.getSanitizedStatusSummary()
                     + "\n" + snsLongShotHook.getSanitizedStatusSummary()
-                    + "\n" + chatMenuPurifyHook.getSanitizedStatusSummary();
+                    + "\n" + chatMenuPurifyHook.getSanitizedStatusSummary()
+                    + "\n" + voiceForwardHook.getSanitizedStatusSummary()
+                    + "\n" + diceRpsHook.getSanitizedStatusSummary();
         }
 
         @Override
@@ -299,6 +370,8 @@ public class WxHelperLiteModule extends XposedModule {
             boolean ok;
             boolean snsOk = false;
             boolean purifyOk = false;
+            boolean voiceOk = false;
+            boolean diceOk = false;
 
             try (DexResolver shared = new DexResolver(this, cl, apkPath)) {
                 ok = antiRevokeHook.install(this, cl, apkPath, shared);
@@ -318,6 +391,12 @@ public class WxHelperLiteModule extends XposedModule {
                     purifyOk = (forceReinstall || !chatMenuPurifyHook.isInstalled())
                             ? chatMenuPurifyHook.install(this, cl, apkPath, shared)
                             : true;
+                    voiceOk = (forceReinstall || !voiceForwardHook.isInstalled())
+                            ? voiceForwardHook.install(this, cl, apkPath, shared)
+                            : true;
+                    diceOk = (forceReinstall || !diceRpsHook.isInstalled())
+                            ? diceRpsHook.install(this, cl, apkPath, shared)
+                            : true;
                 }
             }
 
@@ -327,7 +406,7 @@ public class WxHelperLiteModule extends XposedModule {
                     + ", ok=" + ok
                     + ", cache=" + DexCacheStore.getDiagSummary() + ")");
             if (TARGET_PACKAGE.equals(processName)) {
-                return ok || snsOk || purifyOk;
+                return ok || snsOk || purifyOk || voiceOk || diceOk;
             }
             return ok;
         }
@@ -359,6 +438,11 @@ public class WxHelperLiteModule extends XposedModule {
             chatMenuPurifyHook.setPurifyEnabled(sp.getBoolean(KEY_MENU_PURIFY_ENABLED, false));
             Set<String> hidden = sp.getStringSet(KEY_HIDDEN_MENU_TITLES, null);
             chatMenuPurifyHook.setHiddenMenuTitles(hidden != null ? new HashSet<>(hidden) : new HashSet<>());
+            voiceForwardHook.setEnabled(sp.getBoolean(KEY_VOICE_FORWARD_ENABLED, true));
+            diceRpsHook.setEnabled(sp.getBoolean(KEY_DICE_RPS_ENABLED, false));
+            diceRpsHook.setMode(sp.getInt(KEY_DICE_RPS_MODE, DiceRpsHook.MODE_DIALOG));
+            diceRpsHook.setPresetDice(sp.getInt(KEY_DICE_VALUE, 5));
+            diceRpsHook.setPresetRps(sp.getInt(KEY_RPS_VALUE, 1));
         } catch (Throwable ignored) {
         }
     }
@@ -376,6 +460,22 @@ public class WxHelperLiteModule extends XposedModule {
             }
         } catch (Throwable t) {
             log(Log.WARN, TAG, "Failed to persist pref: " + key, t);
+        }
+    }
+
+    private void persistIntPref(Context context, String key, int value) {
+        try {
+            Context appCtx = context != null && context.getApplicationContext() != null
+                    ? context.getApplicationContext()
+                    : context;
+            if (appCtx != null) {
+                appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putInt(key, value)
+                        .apply();
+            }
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "Failed to persist int pref: " + key, t);
         }
     }
 
@@ -556,6 +656,8 @@ public class WxHelperLiteModule extends XposedModule {
         settingsMenuHook.uninstall();
         snsLongShotHook.uninstall();
         chatMenuPurifyHook.uninstall();
+        voiceForwardHook.uninstall();
+        diceRpsHook.uninstall();
 
         Object saved = param.getSavedInstanceState();
         if (saved instanceof Object[]) {

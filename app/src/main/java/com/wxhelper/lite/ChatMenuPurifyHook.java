@@ -175,7 +175,7 @@ final class ChatMenuPurifyHook {
                 continue;
             }
             String title = item.getTitle().toString().trim();
-            if (title.isEmpty()) {
+            if (title.isEmpty() || VoiceForwardHook.MENU_TITLE.equals(title)) {
                 continue;
             }
             if (observedMenuTitles.add(title)) {
@@ -364,6 +364,7 @@ final class ChatMenuPurifyHook {
         synchronized (hiddenMenuTitles) {
             merged.addAll(hiddenMenuTitles);
         }
+        merged.remove(VoiceForwardHook.MENU_TITLE);
         return new ArrayList<>(merged);
     }
 

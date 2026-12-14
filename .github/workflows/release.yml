@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -42,11 +44,19 @@ jobs:
       - name: Prepare signing keystore if secrets are configured
         env:
           SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           if [ -n "$SIGNING_KEY_BASE64" ]; then
+            if [ -z "$SIGNING_STORE_PASSWORD" ] || [ -z "$SIGNING_KEY_ALIAS" ] || [ -z "$SIGNING_KEY_PASSWORD" ]; then
+              echo "::error::SIGNING_KEY_BASE64 is set, but SIGNING_STORE_PASSWORD, SIGNING_KEY_ALIAS, or SIGNING_KEY_PASSWORD is missing"
+              exit 1
+            fi
             KEYSTORE_PATH="${{ runner.temp }}/release.keystore"
-            printf '%s' "$SIGNING_KEY_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            printf '%s' "$SIGNING_KEY_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
             echo "SIGNING_STORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "Release signing keystore prepared"
           else
             echo "SIGNING_KEY_BASE64 not set, falling back to debug signing"
           fi
@@ -69,10 +79,54 @@ jobs:
           name: WxHelperLite-api102-v${{ steps.ver.outputs.version }}
           path: WxHelperLite-api102-v*.apk
 
+      - name: Extract release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: python3 {0}
+        run: |
+          import os, re, subprocess
+
+          tag = os.environ.get("GITHUB_REF_NAME", "").strip()
+          body = ""
+          if os.path.isfile("CHANGELOG.md") and tag:
+              with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+                  content = f.read()
+              pattern = re.compile(
+                  r"(?m)^#{2,3}\s+" + re.escape(tag) + r"(?=\s|\(|$).*$"
+              )
+              m = pattern.search(content)
+              if m:
+                  start = m.end()
+                  next_m = re.search(r"(?m)^#{2,3}\s+", content[start:])
+                  end = start + next_m.start() if next_m else len(content)
+                  body = content[start:end].strip()
+
+          if not body:
+              try:
+                  prev_tag = subprocess.check_output(
+                      ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                  ).strip()
+                  cmd = ["git", "log", "--pretty=format:- %s", f"{prev_tag}..{tag}"]
+              except Exception:
+                  cmd = ["git", "log", "--pretty=format:- %s", "-n", "15", tag]
+              try:
+                  commits = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True).strip()
+                  body = commits
+              except Exception:
+                  body = ""
+
+          if not body:
+              body = f"- 发布 {tag}"
+
+          with open("release_notes.md", "w", encoding="utf-8") as out:
+              out.write(f"## {tag} 更新内容\n\n{body}\n")
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: WxHelperLite-api102-v*.apk
+          body_path: release_notes.md
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') || inputs.prerelease }}

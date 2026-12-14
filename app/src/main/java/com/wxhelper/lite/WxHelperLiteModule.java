@@ -219,7 +219,7 @@ public class WxHelperLiteModule extends XposedModule {
 
         @Override
         public String getSanitizedDiagSummary() {
-            return "模块版本：1.1.0 (libxposed API 102)\n"
+            return "模块版本：1.1.1 (libxposed API 102)\n"
                     + "当前进程：" + processName + "\n"
                     + "微信版本：" + weChatVersionDesc + "\n"
                     + "DexKit 缓存：" + DexCacheStore.getDiagSummary() + "\n\n"

@@ -17,7 +17,7 @@ public class MainActivity extends Activity {
         tv.setPadding(pad, pad, pad, pad);
         tv.setTextSize(15f);
         tv.setText(
-                "微信助手 Lite v1.1.0 (LSPosed API 102)\n\n"
+                "微信助手 Lite v1.1.1 (LSPosed API 102)\n\n"
                         + "状态：模块已安装（默认不显示桌面图标）\n"
                         + "Xposed API：libxposed API 102 (minApiVersion=102, targetApiVersion=102)\n"
                         + "目标作用域：com.tencent.mm\n"

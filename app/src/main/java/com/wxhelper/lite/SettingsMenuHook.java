@@ -88,7 +88,7 @@ final class SettingsMenuHook {
     private static final String TAG = "WxHelperLite";
     private static final int MENU_ID = 0x574C01;
     private static final String MENU_TITLE = "微信助手 Lite";
-    private static final String VERSION_LABEL = "v1.1.0";
+    private static final String VERSION_LABEL = "v1.1.1";
     private static final String ENTRY_TAG = "wx_helper_lite_settings_entry";
 
     private static final String CLS_BASE_SETTING_PREF_UI =

@@ -66,7 +66,7 @@ gradle assembleRelease --no-daemon
 
 ### GitHub Actions 自动发版（可选固定签名）
 
-工作流 [`.github/workflows/release.yml`](.github/workflows/release.yml) 会在推送 `v*` 标签或手动触发 `workflow_dispatch` 时自动编译 APK 并发布 Release。
+工作流 [`.github/workflows/release.yml`](.github/workflows/release.yml) 会在推送 `v*` 标签或手动触发 `workflow_dispatch` 时自动编译 APK，并从 [`CHANGELOG.md`](CHANGELOG.md) 自动提取对应版本更新内容发布至 Release 页面。
 
 - 默认无需配置即可自动回退使用临时 `debug` 签名。
 - 如希望公开发布版本支持用户直接覆盖升级，可在仓库 **Settings → Secrets and variables → Actions** 中添加以下 4 个 Secret：

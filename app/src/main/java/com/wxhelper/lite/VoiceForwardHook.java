@@ -84,6 +84,7 @@ final class VoiceForwardHook {
     private static final Set<String> CHAT_MENU_TITLES = new HashSet<>(Arrays.asList(
             "复制", "转发", "收藏", "删除", "多选", "引用", "提醒", "翻译",
             "听筒播放", "扬声器播放", "转为文字", "从头播放", "语音转文字", "转文字",
+            "隐藏文字", "收起文字", "倍速播放", "设为浮窗", "暂停播放", "继续播放",
             "撤回", "编辑", "搜一搜", "从当前听", "存表情", "添加到表情", "保存到手机"
     ));
 
@@ -138,7 +139,9 @@ final class VoiceForwardHook {
     private volatile XposedModule hostModule;
     private volatile boolean enabled = true;
     private volatile boolean installed = false;
+    private volatile int popupHookCount = 0;
     private volatile String hookStatus = "未初始化";
+    private volatile String lastPopupDiag = "未触发";
     private volatile String lastAction = "暂无";
 
     // Resolved WeChat voice APIs
@@ -150,6 +153,7 @@ final class VoiceForwardHook {
     private volatile Method sceneVoiceRunMethod;
     private volatile Method sceneVoiceStartMethod;
     private volatile Method sceneVoiceGetterMethod;
+    private volatile Class<?> sceneVoiceGetterOwnerClass;
     private volatile Class<?> sceneVoiceServiceClass;
     private volatile Method vfsOpenReadMethod;
     private volatile Method vfsOpenWriteMethod;
@@ -173,6 +177,7 @@ final class VoiceForwardHook {
         }
 
         Class<?> popupClass = null;
+        Method anchorMethod = null;
         DexResolver localResolver = null;
         DexResolver resolver = sharedResolver;
         try {
@@ -181,7 +186,10 @@ final class VoiceForwardHook {
                 resolver = localResolver;
             }
             if (resolver != null) {
-                Method anchorMethod = resolver.findMethodByString(ANCHOR_POPUP_SHOW);
+                anchorMethod = resolver.findMethodByString(ANCHOR_POPUP_SHOW);
+                if (anchorMethod == null) {
+                    anchorMethod = resolver.findMethodByStringsAnd("MicroMsg.MMPopupMenu", ANCHOR_POPUP_SHOW);
+                }
                 if (anchorMethod != null) {
                     popupClass = anchorMethod.getDeclaringClass();
                 }
@@ -220,6 +228,9 @@ final class VoiceForwardHook {
             } else if (!Modifier.isStatic(m.getModifiers()) && hasViewParameter(m)) {
                 viewAnchorMethods.add(m);
             }
+        }
+        if (anchorMethod != null) {
+            targets.add(anchorMethod);
         }
 
         int hookedCount = 0;
@@ -267,26 +278,29 @@ final class VoiceForwardHook {
             }
         }
 
+        this.popupHookCount = hookedCount;
         boolean apiReady = isSendPipelineReady();
         this.installed = hookedCount > 0 && apiReady;
         if (hookedCount <= 0) {
-            hookStatus = "弹窗Hook失败";
+            hookStatus = "弹窗Hook失败(API=" + (apiReady ? "完整" : "缺:" + buildApiMissingDesc()) + ")";
         } else if (!apiReady) {
-            hookStatus = "语音发包API未完整定位(" + buildApiMissingDesc() + ")";
+            hookStatus = "语音发包API缺失(" + buildApiMissingDesc() + ")";
         } else {
             hookStatus = "已就绪";
         }
         module.log(Log.INFO, TAG, "VoiceForwardHook install status=" + hookStatus
+                + ", popupHooks=" + hookedCount
                 + ", startRecord=" + shortMethod(voiceStartRecordMethod)
                 + ", finishRecord=" + shortMethod(voiceFinishRecordMethod)
                 + ", fullPath=" + shortMethod(voiceFullPathMethod)
                 + ", sceneRun=" + shortMethod(sceneVoiceRunMethod)
-                + ", sceneStart=" + shortMethod(sceneVoiceStartMethod));
+                + ", sceneStart=" + shortMethod(sceneVoiceStartMethod)
+                + ", sceneGetter=" + shortMethod(sceneVoiceGetterMethod));
         return hookedCount > 0;
     }
 
     private void resolveVoiceSendApis(XposedModule module, DexResolver resolver) {
-        // 1. VoiceLogic.startRecord(talker, prefix) -> String fileName
+        // 1. VoiceLogic.startRecord(talker[, prefix]) -> String fileName
         voiceStartRecordMethod = resolver.findMethodByStringsAndShape(
                 StringMatchType.Contains,
                 true,
@@ -294,10 +308,63 @@ final class VoiceForwardHook {
                 new Class<?>[] { String.class, String.class },
                 2,
                 "startRecord insert voicestg success");
+        if (voiceStartRecordMethod == null) {
+            voiceStartRecordMethod = resolver.findMethodByStringsAndShape(
+                    StringMatchType.Contains,
+                    true,
+                    String.class,
+                    new Class<?>[] { String.class },
+                    1,
+                    "startRecord insert voicestg success");
+        }
+        if (voiceStartRecordMethod == null) {
+            Method candidate = resolver.findMethodByStringContains("startRecord insert voicestg success");
+            if (isValidVoiceStartRecordMethod(candidate)) {
+                voiceStartRecordMethod = candidate;
+            }
+        }
+        if (voiceStartRecordMethod == null) {
+            Method candidate1 = resolver.findMethodByStringsAndShape(
+                    StringMatchType.Contains,
+                    true,
+                    String.class,
+                    new Class<?>[] { String.class },
+                    1,
+                    "MicroMsg.VoiceLogic",
+                    "startRecord");
+            if (isValidVoiceStartRecordMethod(candidate1)) {
+                voiceStartRecordMethod = candidate1;
+            }
+        }
+        if (voiceStartRecordMethod == null) {
+            Method candidate2 = resolver.findMethodByStringsAndShape(
+                    StringMatchType.Contains,
+                    true,
+                    String.class,
+                    new Class<?>[] { String.class, String.class },
+                    2,
+                    "MicroMsg.VoiceLogic",
+                    "startRecord");
+            if (isValidVoiceStartRecordMethod(candidate2)) {
+                voiceStartRecordMethod = candidate2;
+            }
+        }
 
-        // 2. VoiceLogic.finishRecord(fileName, durationMs, scene[, MsgInfo[, msgSource]]) -> boolean
+        // 2. VoiceLogic.finishRecord(fileName, durationMs[, scene[, MsgInfo[, msgSource]]]) -> boolean
         if (voiceStartRecordMethod != null) {
-            voiceFinishRecordMethod = findVoiceFinishRecordMethod(voiceStartRecordMethod.getDeclaringClass());
+            Class<?> voiceLogicClass = voiceStartRecordMethod.getDeclaringClass();
+            Method byStopAnchor = resolver.findMethodInClassByStringContains(
+                    voiceLogicClass,
+                    true,
+                    boolean.class,
+                    new Class<?>[] { String.class, int.class },
+                    "stopRecord");
+            if (isValidVoiceFinishRecordMethod(byStopAnchor)) {
+                voiceFinishRecordMethod = byStopAnchor;
+            }
+            if (voiceFinishRecordMethod == null) {
+                voiceFinishRecordMethod = findVoiceFinishRecordMethod(voiceLogicClass);
+            }
         }
 
         // 3. Voice full path resolver: getAmrFullPath(fileName, create) or (resKey, fileName, create)
@@ -326,6 +393,23 @@ final class VoiceForwardHook {
                 voiceFullPathMethod = candidate;
             }
         }
+        if (voiceFullPathMethod == null) {
+            Method candidate = resolver.findMethodByStringContains("getAmrFullPath");
+            if (isValidVoiceFullPathMethod(candidate)) {
+                voiceFullPathMethod = candidate;
+            }
+        }
+        if (voiceFullPathMethod == null && voiceStartRecordMethod != null) {
+            Method candidate = resolver.findMethodInClassByStringContains(
+                    voiceStartRecordMethod.getDeclaringClass(),
+                    true,
+                    String.class,
+                    new Class<?>[] { String.class },
+                    "getFullPath");
+            if (isValidVoiceFullPathMethod(candidate)) {
+                voiceFullPathMethod = candidate;
+            }
+        }
 
         // 4. Optional message-aware voice path resolver for modern WeChat
         Method msgPathCandidate = resolver.findMethodByStringContains("[f11]getVoiceFullPath, businessType: ");
@@ -341,6 +425,15 @@ final class VoiceForwardHook {
                 new Class<?>[] { Class.class },
                 1,
                 "calling getService(...)");
+        if (serviceManagerGetServiceMethod == null) {
+            serviceManagerGetServiceMethod = resolver.findMethodByStringsAndShape(
+                    StringMatchType.Contains,
+                    true,
+                    null,
+                    new Class<?>[] { Class.class },
+                    1,
+                    "calling getService(");
+        }
 
         // 6. SceneVoiceService run / startRecvAndSend / getter
         sceneVoiceRunMethod = resolver.findMethodByStringsAndShape(
@@ -351,10 +444,30 @@ final class VoiceForwardHook {
                 0,
                 "MicroMsg.SceneVoiceService",
                 "run() %s");
+        if (sceneVoiceRunMethod == null) {
+            sceneVoiceRunMethod = resolver.findMethodByStringsAndShape(
+                    StringMatchType.Contains,
+                    false,
+                    void.class,
+                    new Class<?>[0],
+                    0,
+                    "MicroMsg.SceneVoiceService",
+                    "run(");
+        }
         sceneVoiceStartMethod = resolver.findMethodByStringsAnd(
                 "MicroMsg.SceneVoiceService",
                 "Start Recv[%s] :%s",
                 "Start Send :");
+        if (sceneVoiceStartMethod == null) {
+            sceneVoiceStartMethod = resolver.findMethodByStringsAndShape(
+                    StringMatchType.Contains,
+                    false,
+                    null,
+                    null,
+                    -1,
+                    "MicroMsg.SceneVoiceService",
+                    "Start Send");
+        }
         if (sceneVoiceRunMethod != null) {
             sceneVoiceServiceClass = sceneVoiceRunMethod.getDeclaringClass();
         } else if (sceneVoiceStartMethod != null && !Modifier.isStatic(sceneVoiceStartMethod.getModifiers())) {
@@ -370,20 +483,18 @@ final class VoiceForwardHook {
                 "//voicetrymore",
                 "getVoiceService %s");
         if (holderMethod != null) {
-            Class<?> holderCls = holderMethod.getDeclaringClass();
-            if (sceneVoiceServiceClass != null) {
-                sceneVoiceGetterMethod = findSceneVoiceGetter(holderCls, sceneVoiceServiceClass);
+            resolveSceneVoiceGetterFromHolder(holderMethod);
+        }
+        if (sceneVoiceGetterMethod == null) {
+            Method subCoreMethod = resolver.findMethodByStringContains("getVoiceService %s");
+            if (subCoreMethod == null) {
+                subCoreMethod = resolver.findMethodByStringContains("MicroMsg.SubCoreVoice");
             }
-            if (sceneVoiceGetterMethod == null
-                    && Modifier.isStatic(holderMethod.getModifiers())
-                    && holderMethod.getParameterCount() == 0
-                    && holderMethod.getReturnType() != void.class
-                    && !holderMethod.getReturnType().isPrimitive()) {
-                holderMethod.setAccessible(true);
-                sceneVoiceGetterMethod = holderMethod;
-                if (sceneVoiceServiceClass == null) {
-                    sceneVoiceServiceClass = holderMethod.getReturnType();
-                }
+            if (subCoreMethod == null) {
+                subCoreMethod = resolver.findMethodByStringContains("//voicetrymore");
+            }
+            if (subCoreMethod != null) {
+                resolveSceneVoiceGetterFromHolder(subCoreMethod);
             }
         }
         if (sceneVoiceRunMethod == null && sceneVoiceServiceClass != null) {
@@ -404,12 +515,77 @@ final class VoiceForwardHook {
         }
     }
 
+    private void resolveSceneVoiceGetterFromHolder(Method holderMethod) {
+        if (holderMethod == null) {
+            return;
+        }
+        Class<?> holderCls = holderMethod.getDeclaringClass();
+        if (sceneVoiceServiceClass != null) {
+            sceneVoiceGetterMethod = findSceneVoiceGetter(holderCls, sceneVoiceServiceClass);
+            if (sceneVoiceGetterMethod != null) {
+                sceneVoiceGetterOwnerClass = null;
+                return;
+            }
+        }
+        if (Modifier.isStatic(holderMethod.getModifiers())
+                && holderMethod.getParameterCount() == 0
+                && holderMethod.getReturnType() != void.class
+                && !holderMethod.getReturnType().isPrimitive()) {
+            holderMethod.setAccessible(true);
+            sceneVoiceGetterMethod = holderMethod;
+            sceneVoiceGetterOwnerClass = null;
+            if (sceneVoiceServiceClass == null) {
+                sceneVoiceServiceClass = holderMethod.getReturnType();
+            }
+            return;
+        }
+        if (sceneVoiceServiceClass != null) {
+            Method instGetter = findInstanceSceneVoiceGetter(holderCls, sceneVoiceServiceClass);
+            if (instGetter != null) {
+                sceneVoiceGetterMethod = instGetter;
+                sceneVoiceGetterOwnerClass = holderCls;
+            }
+        }
+    }
+
+    private static boolean isValidVoiceStartRecordMethod(Method method) {
+        if (method == null || !Modifier.isStatic(method.getModifiers()) || method.getReturnType() != String.class) {
+            return false;
+        }
+        Class<?>[] params = method.getParameterTypes();
+        if (params.length == 1) {
+            return params[0] == String.class;
+        }
+        if (params.length == 2) {
+            return params[0] == String.class
+                    && (params[1] == String.class
+                    || params[1] == int.class
+                    || params[1] == Integer.class
+                    || params[1] == boolean.class
+                    || params[1] == Boolean.class);
+        }
+        return false;
+    }
+
+    private static boolean isValidVoiceFinishRecordMethod(Method method) {
+        if (method == null || !Modifier.isStatic(method.getModifiers()) || method.getReturnType() != boolean.class) {
+            return false;
+        }
+        Class<?>[] params = method.getParameterTypes();
+        if (params.length < 2 || params.length > 5) {
+            return false;
+        }
+        return params[0] == String.class
+                && (params[1] == int.class || params[1] == Integer.class);
+    }
+
     private Method findVoiceFinishRecordMethod(Class<?> voiceLogicClass) {
         if (voiceLogicClass == null) {
             return null;
         }
         Method best = null;
         int bestScore = -1;
+        Method twoParamFallback = null;
         for (Method m : voiceLogicClass.getDeclaredMethods()) {
             if (m.isBridge() || m.isSynthetic() || !Modifier.isStatic(m.getModifiers())) {
                 continue;
@@ -418,7 +594,7 @@ final class VoiceForwardHook {
                 continue;
             }
             Class<?>[] params = m.getParameterTypes();
-            if (params.length < 3 || params.length > 5) {
+            if (params.length < 2 || params.length > 5) {
                 continue;
             }
             if (params[0] != String.class) {
@@ -427,18 +603,23 @@ final class VoiceForwardHook {
             if (params[1] != int.class && params[1] != Integer.class) {
                 continue;
             }
+            if (params.length == 2) {
+                if (twoParamFallback == null) {
+                    twoParamFallback = m;
+                }
+                continue;
+            }
             if (params[2] != int.class && params[2] != Integer.class) {
                 continue;
             }
             if (params.length >= 4) {
-                if (params[3].isPrimitive()) {
-                    continue;
-                }
-                if (msgInfoClass != null && !params[3].isAssignableFrom(msgInfoClass)) {
-                    if (!params[3].getName().startsWith("com.tencent.mm.storage.")) {
-                        continue;
-                    }
-                } else if (msgInfoClass == null && !params[3].getName().startsWith("com.tencent.mm.storage.")) {
+                Class<?> p3 = params[3];
+                boolean allowedFourth = p3 == String.class
+                        || p3 == boolean.class
+                        || p3 == Boolean.class
+                        || p3.getName().startsWith("com.tencent.mm.storage.")
+                        || (msgInfoClass != null && p3.isAssignableFrom(msgInfoClass));
+                if (!allowedFourth) {
                     continue;
                 }
             }
@@ -451,10 +632,11 @@ final class VoiceForwardHook {
                 bestScore = score;
             }
         }
-        if (best != null) {
-            best.setAccessible(true);
+        Method selected = best != null ? best : twoParamFallback;
+        if (selected != null) {
+            selected.setAccessible(true);
         }
-        return best;
+        return selected;
     }
 
     private static boolean isValidVoiceFullPathMethod(Method method) {
@@ -462,9 +644,11 @@ final class VoiceForwardHook {
             return false;
         }
         Class<?>[] params = method.getParameterTypes();
+        if (params.length == 1) {
+            return params[0] == String.class;
+        }
         if (params.length == 2) {
-            return Modifier.isStatic(method.getModifiers())
-                    && params[0] == String.class
+            return params[0] == String.class
                     && (params[1] == boolean.class || params[1] == Boolean.class);
         }
         return params.length == 3
@@ -498,6 +682,36 @@ final class VoiceForwardHook {
                 continue;
             }
             if (!Modifier.isStatic(m.getModifiers()) || m.getParameterCount() != 0) {
+                continue;
+            }
+            Class<?> ret = m.getReturnType();
+            if (ret == void.class || ret.isPrimitive()) {
+                continue;
+            }
+            if (serviceCls.equals(ret)) {
+                m.setAccessible(true);
+                return m;
+            }
+            if (ret.isAssignableFrom(serviceCls) && best == null) {
+                best = m;
+            }
+        }
+        if (best != null) {
+            best.setAccessible(true);
+        }
+        return best;
+    }
+
+    private static Method findInstanceSceneVoiceGetter(Class<?> holderCls, Class<?> serviceCls) {
+        if (holderCls == null || serviceCls == null) {
+            return null;
+        }
+        Method best = null;
+        for (Method m : holderCls.getDeclaredMethods()) {
+            if (m.isBridge() || m.isSynthetic()) {
+                continue;
+            }
+            if (Modifier.isStatic(m.getModifiers()) || m.getParameterCount() != 0) {
                 continue;
             }
             Class<?> ret = m.getReturnType();
@@ -558,11 +772,23 @@ final class VoiceForwardHook {
         }
     }
 
+    private boolean hasSceneVoiceTrigger() {
+        boolean hasStaticTrigger =
+                (sceneVoiceRunMethod != null && Modifier.isStatic(sceneVoiceRunMethod.getModifiers()))
+                        || (sceneVoiceStartMethod != null && Modifier.isStatic(sceneVoiceStartMethod.getModifiers()));
+        if (hasStaticTrigger) {
+            return true;
+        }
+        boolean hasMethod = sceneVoiceRunMethod != null || sceneVoiceStartMethod != null;
+        boolean hasReceiverPath = sceneVoiceGetterMethod != null || serviceManagerGetServiceMethod != null;
+        return hasMethod && hasReceiverPath;
+    }
+
     private boolean isSendPipelineReady() {
         return voiceStartRecordMethod != null
                 && voiceFinishRecordMethod != null
                 && voiceFullPathMethod != null
-                && (sceneVoiceRunMethod != null || sceneVoiceStartMethod != null);
+                && hasSceneVoiceTrigger();
     }
 
     private String buildApiMissingDesc() {
@@ -570,7 +796,11 @@ final class VoiceForwardHook {
         if (voiceStartRecordMethod == null) missing.add("startRecord");
         if (voiceFinishRecordMethod == null) missing.add("finishRecord");
         if (voiceFullPathMethod == null) missing.add("fullPath");
-        if (sceneVoiceRunMethod == null && sceneVoiceStartMethod == null) missing.add("sceneVoice");
+        if (sceneVoiceRunMethod == null && sceneVoiceStartMethod == null) {
+            missing.add("sceneVoice");
+        } else if (!hasSceneVoiceTrigger()) {
+            missing.add("serviceMgr");
+        }
         return TextUtils.join(",", missing);
     }
 
@@ -607,14 +837,20 @@ final class VoiceForwardHook {
                     .setId("wx-helper-lite.voice-forward.activity-result")
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
-                        Object res = chain.proceed();
-                        dispatchActivityResultHook(chain);
-                        return res;
+                        if (isOurVoiceForwardActivityResult(chain)) {
+                            dispatchActivityResultHook(chain);
+                            return null;
+                        }
+                        return chain.proceed();
                     }));
         } catch (Throwable t) {
             module.log(Log.WARN, TAG, "VoiceForwardHook failed to hook Activity.onActivityResult", t);
         }
 
+        hookSubclassActivityResult(module, classLoader, "com.tencent.mm.ui.MMFragmentActivity",
+                "wx-helper-lite.voice-forward.mmfragment-result");
+        hookSubclassActivityResult(module, classLoader, "com.tencent.mm.ui.MMActivity",
+                "wx-helper-lite.voice-forward.mmactivity-result");
         hookSubclassActivityResult(module, classLoader, "com.tencent.mm.ui.LauncherUI",
                 "wx-helper-lite.voice-forward.launcher-result");
         hookSubclassActivityResult(module, classLoader, "com.tencent.mm.ui.chatting.ChattingUI",
@@ -630,12 +866,23 @@ final class VoiceForwardHook {
                     .setId(hookId)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
-                        Object res = chain.proceed();
-                        dispatchActivityResultHook(chain);
-                        return res;
+                        if (isOurVoiceForwardActivityResult(chain)) {
+                            dispatchActivityResultHook(chain);
+                            return null;
+                        }
+                        return chain.proceed();
                     }));
         } catch (Throwable ignored) {
         }
+    }
+
+    private boolean isOurVoiceForwardActivityResult(XposedInterface.Chain chain) {
+        List<Object> args = chain.getArgs();
+        if (args == null || args.size() < 3) {
+            return false;
+        }
+        return Integer.valueOf(REQ_CODE_FORWARD_VOICE).equals(args.get(0))
+                && pendingForward.get() != null;
     }
 
     private void dispatchActivityResultHook(XposedInterface.Chain chain) {
@@ -730,22 +977,27 @@ final class VoiceForwardHook {
         List<View> candidates = resolveCandidateAnchorViews(activity, popupMenu);
         ResolvedTarget resolvedTarget = resolveMsgInfo(candidates, popupMenu);
         if (resolvedTarget == null || resolvedTarget.msgInfo == null) {
+            lastPopupDiag = "未定位MsgInfo";
             return;
         }
         Object msgInfo = resolvedTarget.msgInfo;
         Integer typeObj = readIntField(msgInfo, "field_type");
         if (typeObj == null || typeObj != MSG_TYPE_VOICE) {
+            lastPopupDiag = "非语音(type=" + typeObj + ")";
             return;
         }
         String imgPath = readStringField(msgInfo, "field_imgPath");
         if (TextUtils.isEmpty(imgPath)) {
+            lastPopupDiag = "语音缺imgPath";
             return;
         }
 
         MenuItem addedItem = menu.add(0, MENU_ID_FORWARD_VOICE, 0, MENU_TITLE);
         if (addedItem == null) {
+            lastPopupDiag = "菜单添加失败";
             return;
         }
+        lastPopupDiag = "已注入";
         Drawable icon = createForwardDrawable(activity);
         if (icon != null) {
             addedItem.setIcon(icon);
@@ -923,6 +1175,7 @@ final class VoiceForwardHook {
                     intent.putExtra("Select_Conv_From", 0);
                     intent.putExtra("Select_Conv_User", "");
                     intent.putExtra("Select_Conv_Forward", false);
+                    intent.putExtra("Select_Conv_ui_title", MENU_TITLE);
                     activity.startActivityForResult(intent, REQ_CODE_FORWARD_VOICE);
                 } catch (Throwable t) {
                     pendingForward.compareAndSet(next, null);
@@ -979,11 +1232,12 @@ final class VoiceForwardHook {
                     ? "silk_"
                     : "amr_";
             for (String talker : targets) {
+                String[] stageErr = new String[1];
                 try {
-                    if (sendSingleVoice(talker, prefix, pending.sourceFile, pending.durationMs)) {
+                    if (sendSingleVoice(talker, prefix, pending.sourceFile, pending.durationMs, stageErr)) {
                         ok++;
                     } else if (failStage.isEmpty()) {
-                        failStage = "发送调用返回失败";
+                        failStage = stageErr[0] != null ? stageErr[0] : "发送调用返回失败";
                     }
                 } catch (Throwable t) {
                     if (failStage.isEmpty()) {
@@ -1020,54 +1274,105 @@ final class VoiceForwardHook {
         }
     }
 
-    private boolean sendSingleVoice(String talker, String prefix, File sourceFile, int durationMs)
+    private boolean sendSingleVoice(
+            String talker, String prefix, File sourceFile, int durationMs, String[] errOut)
             throws Exception {
         if (TextUtils.isEmpty(talker) || sourceFile == null || !sourceFile.isFile()) {
+            if (errOut != null) errOut[0] = "无效会话或语音源文件";
             return false;
         }
-        String newFileName = (String) voiceStartRecordMethod.invoke(null, talker, prefix);
+        String newFileName = invokeStartRecord(talker, prefix);
         if (TextUtils.isEmpty(newFileName)) {
+            if (errOut != null) errOut[0] = "startRecord返回空";
             return false;
         }
         String destPath = resolveFullPath(newFileName, true);
         if (TextUtils.isEmpty(destPath)) {
+            if (errOut != null) errOut[0] = "目标语音路径为空";
             return false;
         }
         if (!copyFileToWeChatPath(sourceFile, destPath)) {
+            if (errOut != null) errOut[0] = "写入语音文件失败";
             return false;
         }
         boolean finishOk = invokeFinishRecord(newFileName, durationMs);
         if (!finishOk && hostModule != null) {
             hostModule.log(Log.WARN, TAG, "finishRecord returned false, still waking SceneVoiceService");
         }
-        triggerSceneVoiceService();
+        boolean woken = triggerSceneVoiceService();
+        if (!woken) {
+            if (hostModule != null) {
+                hostModule.log(Log.WARN, TAG, "triggerSceneVoiceService failed: no SceneVoiceService receiver");
+            }
+            if (errOut != null) errOut[0] = "未获取到SceneVoiceService实例";
+            return false;
+        }
         return true;
+    }
+
+    private String invokeStartRecord(String talker, String prefix) throws Exception {
+        Method method = voiceStartRecordMethod;
+        if (method == null) {
+            return null;
+        }
+        Class<?>[] params = method.getParameterTypes();
+        Object result;
+        if (params.length == 1) {
+            result = method.invoke(null, talker);
+        } else if (params.length == 2) {
+            if (params[1] == String.class) {
+                result = method.invoke(null, talker, prefix);
+            } else if (params[1] == int.class || params[1] == Integer.class) {
+                result = method.invoke(null, talker, 0);
+            } else if (params[1] == boolean.class || params[1] == Boolean.class) {
+                result = method.invoke(null, talker, Boolean.FALSE);
+            } else {
+                throw new IllegalStateException("Unsupported startRecord p1: " + params[1].getName());
+            }
+        } else {
+            throw new IllegalStateException("Unsupported startRecord params: " + params.length);
+        }
+        return result instanceof String ? (String) result : null;
     }
 
     private boolean invokeFinishRecord(String fileName, int durationMs) throws Exception {
         Method method = voiceFinishRecordMethod;
         Class<?>[] params = method.getParameterTypes();
-        Object result;
-        switch (params.length) {
-            case 3:
-                result = method.invoke(null, fileName, durationMs, 0);
-                break;
-            case 4:
-                result = method.invoke(null, fileName, durationMs, 0, null);
-                break;
-            case 5:
-                result = method.invoke(null, fileName, durationMs, 0, null, "");
-                break;
-            default:
-                throw new IllegalStateException("Unsupported finishRecord params: " + params.length);
+        if (params.length < 2) {
+            throw new IllegalStateException("Unsupported finishRecord params: " + params.length);
         }
+        Object[] callArgs = new Object[params.length];
+        callArgs[0] = fileName;
+        callArgs[1] = durationMs;
+        for (int i = 2; i < params.length; i++) {
+            Class<?> pt = params[i];
+            if (pt == int.class || pt == Integer.class) {
+                callArgs[i] = 0;
+            } else if (pt == long.class || pt == Long.class) {
+                callArgs[i] = 0L;
+            } else if (pt == boolean.class || pt == Boolean.class) {
+                callArgs[i] = Boolean.FALSE;
+            } else if (pt == String.class) {
+                callArgs[i] = "";
+            } else {
+                callArgs[i] = null;
+            }
+        }
+        Object result = method.invoke(null, callArgs);
         return result instanceof Boolean && (Boolean) result;
     }
 
-    private void triggerSceneVoiceService() throws Exception {
+    private boolean triggerSceneVoiceService() throws Exception {
         Object service = null;
         if (sceneVoiceGetterMethod != null) {
-            service = sceneVoiceGetterMethod.invoke(null);
+            Object getterTarget = Modifier.isStatic(sceneVoiceGetterMethod.getModifiers())
+                    ? null
+                    : getWeChatService(sceneVoiceGetterOwnerClass != null
+                            ? sceneVoiceGetterOwnerClass
+                            : sceneVoiceGetterMethod.getDeclaringClass());
+            if (Modifier.isStatic(sceneVoiceGetterMethod.getModifiers()) || getterTarget != null) {
+                service = sceneVoiceGetterMethod.invoke(getterTarget);
+            }
         }
         if (service == null && sceneVoiceServiceClass != null) {
             service = getWeChatService(sceneVoiceServiceClass);
@@ -1078,15 +1383,17 @@ final class VoiceForwardHook {
                     : (service != null ? service : getWeChatService(sceneVoiceRunMethod.getDeclaringClass()));
             if (Modifier.isStatic(sceneVoiceRunMethod.getModifiers()) || recv != null) {
                 sceneVoiceRunMethod.invoke(recv);
-                return;
+                return true;
             }
         }
         if (sceneVoiceStartMethod != null) {
             if (Modifier.isStatic(sceneVoiceStartMethod.getModifiers())) {
                 if (sceneVoiceStartMethod.getParameterCount() == 0) {
                     sceneVoiceStartMethod.invoke(null);
+                    return true;
                 } else if (sceneVoiceStartMethod.getParameterCount() == 1) {
                     sceneVoiceStartMethod.invoke(null, service);
+                    return true;
                 }
             } else {
                 Object recv = (service != null && sceneVoiceStartMethod.getDeclaringClass().isInstance(service))
@@ -1096,12 +1403,15 @@ final class VoiceForwardHook {
                     int pCount = sceneVoiceStartMethod.getParameterCount();
                     if (pCount == 0) {
                         sceneVoiceStartMethod.invoke(recv);
+                        return true;
                     } else if (pCount == 1) {
                         sceneVoiceStartMethod.invoke(recv, service);
+                        return true;
                     }
                 }
             }
         }
+        return false;
     }
 
     private boolean copyFileToWeChatPath(File source, String destPath) {
@@ -1273,6 +1583,10 @@ final class VoiceForwardHook {
                 return "";
             }
             Class<?>[] params = voiceFullPathMethod.getParameterTypes();
+            if (params.length == 1) {
+                Object val = voiceFullPathMethod.invoke(target, fileName);
+                return val instanceof String ? (String) val : "";
+            }
             if (params.length == 2) {
                 Object val = voiceFullPathMethod.invoke(target, fileName, Boolean.valueOf(create));
                 return val instanceof String ? (String) val : "";
@@ -1529,6 +1843,19 @@ final class VoiceForwardHook {
             } catch (Throwable ignored) {
             }
         }
+        if (result.isEmpty()) {
+            String altRaw = data.getStringExtra("Select_Contact");
+            if (!TextUtils.isEmpty(altRaw)) {
+                for (String part : altRaw.split(",")) {
+                    if (part != null) {
+                        String trimmed = part.trim();
+                        if (!trimmed.isEmpty()) {
+                            result.add(trimmed);
+                        }
+                    }
+                }
+            }
+        }
         return new ArrayList<>(result);
     }
 
@@ -1762,7 +2089,7 @@ final class VoiceForwardHook {
         }
 
         View rowCandidate = anchorView;
-        for (int i = 0; i < 4 && rowCandidate != null; i++) {
+        for (int i = 0; i < 7 && rowCandidate != null; i++) {
             ViewParent p = rowCandidate.getParent();
             if (!(p instanceof View)) {
                 break;
@@ -1810,7 +2137,7 @@ final class VoiceForwardHook {
         ArrayDeque<View> queue = new ArrayDeque<>();
         queue.add(root);
         int count = 0;
-        while (!queue.isEmpty() && count < 48) {
+        while (!queue.isEmpty() && count < 80) {
             View v = queue.poll();
             count++;
             Object found = inspectViewForMsgInfo(v);
@@ -2076,21 +2403,53 @@ final class VoiceForwardHook {
         this.enabled = enabled;
     }
 
+    private String buildApiShapeSummary() {
+        return "弹窗=" + popupHookCount
+                + " | start=" + paramTag(voiceStartRecordMethod)
+                + ",finish=" + paramTag(voiceFinishRecordMethod)
+                + ",path=" + paramTag(voiceFullPathMethod)
+                + ",svc=" + sceneSvcTag()
+                + ",vfs=" + ((vfsOpenReadMethod != null && vfsOpenWriteMethod != null) ? "开" : "关");
+    }
+
+    private static String paramTag(Method m) {
+        return m != null ? m.getParameterCount() + "参" : "无";
+    }
+
+    private String sceneSvcTag() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(sceneVoiceRunMethod != null ? "run" : (sceneVoiceStartMethod != null ? "start" : "无"));
+        sb.append('/');
+        if (sceneVoiceGetterMethod != null) {
+            sb.append(sceneVoiceGetterOwnerClass != null ? "inst" : "static");
+        } else if (serviceManagerGetServiceMethod != null) {
+            sb.append("srvMgr");
+        } else {
+            sb.append("无");
+        }
+        return sb.toString();
+    }
+
     String getStatusSummary() {
         return "语音转发：" + hookStatus
-                + "（开关：" + (enabled ? "开启" : "关闭")
+                + "（" + buildApiShapeSummary()
+                + " | 开关：" + (enabled ? "开启" : "关闭")
                 + " / 已转发 " + forwardCount.get() + " 条"
+                + " / 最近弹窗：" + lastPopupDiag
                 + " / 最近：" + lastAction + "）";
     }
 
     String getSanitizedStatusSummary() {
         return "语音转发：" + hookStatus
-                + "（开关：" + (enabled ? "开启" : "关闭")
-                + " / 已转发 " + forwardCount.get() + " 条）";
+                + "（" + buildApiShapeSummary()
+                + " | 开关：" + (enabled ? "开启" : "关闭")
+                + " / 已转发 " + forwardCount.get() + " 条"
+                + " / 最近弹窗：" + lastPopupDiag + "）";
     }
 
     synchronized void uninstall() {
         installed = false;
+        popupHookCount = 0;
         for (XposedInterface.HookHandle handle : activeHandles) {
             try {
                 handle.unhook();
@@ -2110,9 +2469,11 @@ final class VoiceForwardHook {
         sceneVoiceRunMethod = null;
         sceneVoiceStartMethod = null;
         sceneVoiceGetterMethod = null;
+        sceneVoiceGetterOwnerClass = null;
         sceneVoiceServiceClass = null;
         vfsOpenReadMethod = null;
         vfsOpenWriteMethod = null;
         hookStatus = "未初始化";
+        lastPopupDiag = "未触发";
     }
 }

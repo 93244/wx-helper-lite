@@ -1,12 +1,12 @@
 package com.wxhelper.lite;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Application;
 import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
@@ -24,17 +24,22 @@ import android.os.Bundle;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.widget.AbsListView;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ListAdapter;
 import android.widget.ListView;
+import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -43,9 +48,15 @@ import android.widget.Toast;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.function.IntConsumer;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -82,14 +93,24 @@ final class SettingsMenuHook {
         int getPresetRps();
         void setPresetRps(Context context, int value);
         String getDiceRpsCompactSummary();
+        boolean isBottomTabPurifyEnabled();
+        boolean isBottomTabHideDiscover();
+        boolean isBottomTabHideContacts();
+        boolean isBottomTabHideAll();
+        void setBottomTabPurifyConfig(Context context, boolean enabled, boolean hideDiscover, boolean hideContacts, boolean hideAll);
+        String getBottomTabCompactSummary();
+        boolean isPlusMenuEntryEnabled();
+        void setPlusMenuEntryEnabled(Context context, boolean enabled);
         boolean retryInstall(Application app);
     }
 
     private static final String TAG = "WxHelperLite";
     private static final int MENU_ID = 0x574C01;
     private static final String MENU_TITLE = "微信助手 Lite";
-    private static final String VERSION_LABEL = "v1.1.1";
+    static final String VERSION_LABEL = "v1.2.0";
     private static final String ENTRY_TAG = "wx_helper_lite_settings_entry";
+    private static final String PLUS_MENU_HEADER_TAG = "wx_helper_lite_plus_header";
+    private static final String PLUS_MENU_WRAPPER_TAG = "wx_helper_lite_plus_wrapper";
 
     private static final String CLS_BASE_SETTING_PREF_UI =
             "com.tencent.mm.plugin.setting.ui.setting_new.base.BaseSettingPrefUI";
@@ -98,12 +119,39 @@ final class SettingsMenuHook {
     private static final String CLS_LEGACY_SETTINGS_UI =
             "com.tencent.mm.plugin.setting.ui.setting.SettingsUI";
     private static final String CLS_MM_ACTIVITY = "com.tencent.mm.ui.MMActivity";
+    private static final String CLS_LAUNCHER_UI = "com.tencent.mm.ui.LauncherUI";
+
+    private static final Set<String> PLUS_MENU_KEYWORDS = new HashSet<>(Arrays.asList(
+            "发起群聊", "添加朋友", "扫一扫", "收付款", "New Chat", "Add Contacts", "Scan", "Money"
+    ));
+    private static final Set<String> HOME_TAB_TITLES = new HashSet<>(Arrays.asList(
+            "微信", "通讯录", "发现", "我", "Chats", "Contacts", "Discover", "Me"
+    ));
+    private static final Set<String> ROOT_SETTINGS_KEYWORDS = new HashSet<>(Arrays.asList(
+            "账号与安全", "新消息通知", "通用", "隐私", "朋友权限", "帮助与反馈", "关于微信", "切换账号", "退出",
+            "Account Security", "Notifications", "General", "Privacy", "About"
+    ));
 
     private final List<XposedInterface.HookHandle> handles = new ArrayList<>();
+    private final Map<View, List<Runnable>> pendingSettingsScans = new WeakHashMap<>();
+    private final Map<PopupWindow, Integer> plusPopupBaseHeights =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private final Map<View, Integer> plusListBaseHeights =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
     private volatile Method addTextOptionMenu;
     private volatile Method removeOptionMenu;
     private volatile String entryPlaceDiag = "未挂载";
+    private volatile String lastObservedActivitySimpleName = "";
+    private volatile boolean plusMenuHooked;
+    private volatile boolean plusMenuEntryEnabled = true;
     private volatile boolean installed;
+    private Application registeredApp;
+    private Application.ActivityLifecycleCallbacks settingsLifecycleCallbacks;
+
+    void setPlusMenuEntryEnabled(boolean enabled) {
+        this.plusMenuEntryEnabled = enabled;
+    }
 
     synchronized boolean install(XposedModule module, ClassLoader classLoader, Callback callback) {
         if (installed || classLoader == null) {
@@ -117,26 +165,596 @@ final class SettingsMenuHook {
                     String.class,
                     MenuItem.OnMenuItemClickListener.class);
             this.removeOptionMenu = mmActivityClass.getMethod("removeOptionMenu", int.class);
-
-            boolean hookedAny = false;
-            hookedAny |= hookSettingUiLifecycle(
-                    module, classLoader, CLS_BASE_SETTING_PREF_UI,
-                    "wx-helper-lite.settings-menu.new", callback);
-            hookedAny |= hookSettingUiLifecycle(
-                    module, classLoader, CLS_LEGACY_SETTINGS_UI,
-                    "wx-helper-lite.settings-menu.legacy", callback);
-
-            this.installed = hookedAny;
-            if (hookedAny) {
-                module.log(Log.INFO, TAG, "Settings menu hook installed");
-            } else {
-                module.log(Log.WARN, TAG, "No settings UI class found for menu hook");
-            }
-            return hookedAny;
         } catch (Throwable t) {
-            module.log(Log.WARN, TAG, "Failed to install settings menu hook", t);
+            module.log(Log.WARN, TAG, "MMActivity option menu fallback unavailable", t);
+        }
+
+        boolean hookedAny = false;
+        hookedAny |= hookSettingUiLifecycle(
+                module, classLoader, CLS_BASE_SETTING_PREF_UI,
+                "wx-helper-lite.settings-menu.new", callback);
+        hookedAny |= hookSettingUiLifecycle(
+                module, classLoader, CLS_MAIN_SETTINGS_UI,
+                "wx-helper-lite.settings-menu.main", callback);
+        hookedAny |= hookSettingUiLifecycle(
+                module, classLoader, CLS_LEGACY_SETTINGS_UI,
+                "wx-helper-lite.settings-menu.legacy", callback);
+        hookedAny |= hookPlusPopupMenu(module, callback);
+
+        this.installed = hookedAny;
+        if (hookedAny) {
+            if ("未挂载".equals(this.entryPlaceDiag)) {
+                this.entryPlaceDiag = "待打开设置页";
+            }
+            module.log(Log.INFO, TAG, "Settings menu hook installed");
+        } else {
+            module.log(Log.WARN, TAG, "No settings UI class found for menu hook");
+        }
+        return hookedAny;
+    }
+
+    synchronized void installLifecycleFallback(XposedModule module, Application app, Callback callback) {
+        if (app == null || settingsLifecycleCallbacks != null) {
+            return;
+        }
+        try {
+            Application.ActivityLifecycleCallbacks cb = new Application.ActivityLifecycleCallbacks() {
+                @Override
+                public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
+                    onCandidateSettingsActivity(module, activity, callback);
+                }
+
+                @Override
+                public void onActivityStarted(Activity activity) {
+                    onCandidateSettingsActivity(module, activity, callback);
+                }
+
+                @Override
+                public void onActivityResumed(Activity activity) {
+                    if (activity != null && !CLS_LAUNCHER_UI.equals(activity.getClass().getName())) {
+                        lastObservedActivitySimpleName = activity.getClass().getSimpleName();
+                    }
+                    onCandidateSettingsActivity(module, activity, callback);
+                }
+
+                @Override
+                public void onActivityPaused(Activity activity) {
+                }
+
+                @Override
+                public void onActivityStopped(Activity activity) {
+                }
+
+                @Override
+                public void onActivitySaveInstanceState(Activity activity, Bundle outState) {
+                }
+
+                @Override
+                public void onActivityDestroyed(Activity activity) {
+                }
+            };
+            app.registerActivityLifecycleCallbacks(cb);
+            this.registeredApp = app;
+            this.settingsLifecycleCallbacks = cb;
+            if ("未挂载".equals(this.entryPlaceDiag)) {
+                this.entryPlaceDiag = "待打开设置页(生命周期已挂)";
+            }
+            this.installed = true;
+        } catch (Throwable t) {
+            if (module != null) {
+                module.log(Log.WARN, TAG, "Failed to install settings lifecycle fallback", t);
+            }
+        }
+    }
+
+    private void onCandidateSettingsActivity(XposedModule module, Activity activity, Callback callback) {
+        if (mayHostRootSettings(activity)) {
+            scheduleSettingsEntryAttachment(module, activity, callback);
+        }
+    }
+
+    private boolean hookPlusPopupMenu(XposedModule module, Callback callback) {
+        boolean hooked = false;
+        try {
+            Method showAsDropDown = PopupWindow.class.getDeclaredMethod(
+                    "showAsDropDown", View.class, int.class, int.class, int.class);
+            XposedInterface.HookHandle h1 = module.hook(showAsDropDown)
+                    .setId("wx-helper-lite.plus-menu.dropdown")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        Object self = chain.getThisObject();
+                        Object anchorObj = chain.getArg(0);
+                        if (self instanceof PopupWindow) {
+                            schedulePlusMenuAttachment(
+                                    (PopupWindow) self,
+                                    anchorObj instanceof View ? (View) anchorObj : null,
+                                    callback);
+                        }
+                        return result;
+                    });
+            handles.add(h1);
+            hooked = true;
+        } catch (Throwable t) {
+            module.log(Log.WARN, TAG, "Failed to hook PopupWindow.showAsDropDown", t);
+        }
+        try {
+            Method showAtLocation = PopupWindow.class.getDeclaredMethod(
+                    "showAtLocation", View.class, int.class, int.class, int.class);
+            XposedInterface.HookHandle h2 = module.hook(showAtLocation)
+                    .setId("wx-helper-lite.plus-menu.location")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        Object self = chain.getThisObject();
+                        Object parentObj = chain.getArg(0);
+                        if (self instanceof PopupWindow) {
+                            schedulePlusMenuAttachment(
+                                    (PopupWindow) self,
+                                    parentObj instanceof View ? (View) parentObj : null,
+                                    callback);
+                        }
+                        return result;
+                    });
+            handles.add(h2);
+            hooked = true;
+        } catch (Throwable t) {
+            module.log(Log.WARN, TAG, "Failed to hook PopupWindow.showAtLocation", t);
+        }
+        this.plusMenuHooked = hooked;
+        return hooked;
+    }
+
+    private void schedulePlusMenuAttachment(
+            PopupWindow popup, View anchorOrParent, Callback callback) {
+        if (popup == null) {
+            return;
+        }
+        View contentView = popup.getContentView();
+        if (contentView == null) {
+            return;
+        }
+        Activity activity = unwrapActivity(anchorOrParent != null ? anchorOrParent.getContext() : null);
+        if (activity == null) {
+            activity = unwrapActivity(contentView.getContext());
+        }
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()
+                || !CLS_LAUNCHER_UI.equals(activity.getClass().getName())) {
+            return;
+        }
+        final Activity targetActivity = activity;
+        final boolean[] handled = { false };
+        Runnable attachTask = () -> {
+            if (!popup.isShowing() || targetActivity.isFinishing() || targetActivity.isDestroyed()) {
+                return;
+            }
+            if (tryAttachPlusMenuEntry(popup, contentView, targetActivity, callback)) {
+                handled[0] = true;
+            }
+        };
+        try {
+            ViewTreeObserver vto = contentView.getViewTreeObserver();
+            if (vto != null && vto.isAlive()) {
+                vto.addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+                    @Override
+                    public boolean onPreDraw() {
+                        ViewTreeObserver cur = contentView.getViewTreeObserver();
+                        if (cur != null && cur.isAlive()) {
+                            cur.removeOnPreDrawListener(this);
+                        }
+                        attachTask.run();
+                        return true;
+                    }
+                });
+            }
+        } catch (Throwable ignored) {
+        }
+        contentView.post(() -> {
+            if (!handled[0]) {
+                attachTask.run();
+            }
+        });
+    }
+
+    private boolean tryAttachPlusMenuEntry(
+            PopupWindow popup, View contentView, Activity activity, Callback callback) {
+        View searchRoot = contentView;
+        if (contentView.getParent() instanceof View
+                && PLUS_MENU_WRAPPER_TAG.equals(((View) contentView.getParent()).getTag())) {
+            searchRoot = (View) contentView.getParent();
+        }
+        View existingHeader = searchRoot.findViewWithTag(PLUS_MENU_HEADER_TAG);
+        ListView listView = findFirstListView(contentView);
+
+        if (!plusMenuEntryEnabled) {
+            if (existingHeader instanceof LinearLayout) {
+                ((LinearLayout) existingHeader).removeAllViews();
+                existingHeader.setVisibility(View.GONE);
+                adjustPlusMenuHeight(popup, contentView, listView, 0);
+                return true;
+            }
             return false;
         }
+        if (!isWeChatPlusMenu(contentView)) {
+            return false;
+        }
+
+        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        float density = dm.density;
+        int rowHeight = Math.round(50f * density);
+        int textColor = 0xFFFFFFFF;
+        float textSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 16f, dm);
+        int padLeft = Math.round(18f * density);
+
+        View sampleRow = findSamplePlusRow(listView, contentView);
+        if (sampleRow != null) {
+            int h = sampleRow.getHeight() > 0 ? sampleRow.getHeight() : sampleRow.getMeasuredHeight();
+            if (h >= Math.round(40f * density) && h <= Math.round(68f * density)) {
+                rowHeight = h;
+            }
+            int pl = sampleRow.getPaddingLeft();
+            if (pl >= Math.round(12f * density) && pl <= Math.round(30f * density)) {
+                padLeft = pl;
+            }
+            TextView tv = findFirstNonEmptyTextView(sampleRow);
+            if (tv != null) {
+                textColor = tv.getCurrentTextColor();
+                float sz = tv.getTextSize();
+                if (sz >= Math.round(12f * density) && sz <= Math.round(22f * density)) {
+                    textSizePx = sz;
+                }
+            }
+        }
+
+        LinearLayout headerBox = existingHeader instanceof LinearLayout ? (LinearLayout) existingHeader : null;
+        if (headerBox == null) {
+            headerBox = new LinearLayout(activity);
+            headerBox.setOrientation(LinearLayout.VERTICAL);
+            headerBox.setTag(PLUS_MENU_HEADER_TAG);
+
+            boolean attached = false;
+            if (listView != null && listView.getParent() instanceof ViewGroup) {
+                attached = wrapPlusMenuListView(activity, popup, contentView, listView, headerBox, rowHeight);
+            }
+            if (!attached && listView != null) {
+                try {
+                    headerBox.setLayoutParams(new AbsListView.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                    listView.addHeaderView(headerBox, null, false);
+                    attached = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!attached) {
+                return false;
+            }
+        }
+
+        headerBox.removeAllViews();
+        headerBox.setVisibility(View.VISIBLE);
+        int iconSize = Math.round(22f * density);
+        int iconGap = Math.round(14f * density);
+        int dividerH = Math.max(1, Math.round(0.5f * density));
+
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(rowHeight);
+        row.setPadding(padLeft, 0, padLeft, 0);
+        row.setBackground(createColorSelector(Color.TRANSPARENT, 0x22FFFFFF));
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setOnClickListener(v -> {
+            try {
+                popup.dismiss();
+            } catch (Throwable ignored) {
+            }
+            View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+            if (decor != null) {
+                decor.post(() -> showControlPanelDialog(activity, callback));
+            } else {
+                showControlPanelDialog(activity, callback);
+            }
+        });
+
+        View icon = new View(activity);
+        icon.setBackground(createPlusSparkDrawable(activity, iconSize, textColor));
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(iconSize, iconSize);
+        iconLp.rightMargin = iconGap;
+        row.addView(icon, iconLp);
+
+        TextView label = new TextView(activity);
+        label.setText(MENU_TITLE);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx);
+        label.setTextColor(textColor);
+        label.setSingleLine(true);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        headerBox.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowHeight));
+
+        View div = new View(activity);
+        div.setBackgroundColor(0x24FFFFFF);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dividerH);
+        divLp.leftMargin = padLeft + iconSize + iconGap;
+        headerBox.addView(div, divLp);
+
+        adjustPlusMenuHeight(popup, contentView, listView, rowHeight + dividerH);
+        return true;
+    }
+
+    private boolean wrapPlusMenuListView(
+            Activity activity, PopupWindow popup, View contentView, ListView listView,
+            LinearLayout headerBox, int rowHeight) {
+        ViewParent vp = listView.getParent();
+        if (!(vp instanceof ViewGroup)) {
+            return false;
+        }
+        try {
+            ViewGroup origParent = (ViewGroup) vp;
+            int idx = origParent.indexOfChild(listView);
+            if (idx < 0) {
+                return false;
+            }
+            final ViewGroup.LayoutParams origLp = listView.getLayoutParams();
+            final Drawable origBg = listView.getBackground();
+            final int origPL = listView.getPaddingLeft();
+            final int origPT = listView.getPaddingTop();
+            final int origPR = listView.getPaddingRight();
+            final int origPB = listView.getPaddingBottom();
+
+            final LinearLayout wrapper = new LinearLayout(activity);
+            wrapper.setOrientation(LinearLayout.VERTICAL);
+            wrapper.setTag(PLUS_MENU_WRAPPER_TAG);
+            if (origBg != null) {
+                wrapper.setBackground(origBg);
+                wrapper.setPadding(origPL, origPT, origPR, origPB);
+                listView.setBackground(null);
+                listView.setPadding(0, 0, 0, 0);
+            }
+            origParent.removeViewAt(idx);
+            wrapper.addView(headerBox, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            boolean bounded = popup.getHeight() > 0 || (origLp != null && origLp.height > 0);
+            LinearLayout.LayoutParams listLp;
+            if (bounded) {
+                listLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            } else {
+                int targetH = listView.getHeight() > 0 ? listView.getHeight() : listView.getMeasuredHeight();
+                if (targetH <= 0 && listView.getAdapter() != null) {
+                    targetH = listView.getAdapter().getCount() * rowHeight;
+                }
+                listLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        targetH > 0 ? targetH : ViewGroup.LayoutParams.WRAP_CONTENT);
+            }
+            wrapper.addView(listView, listLp);
+            if (origLp != null) {
+                origParent.addView(wrapper, idx, origLp);
+            } else {
+                origParent.addView(wrapper, idx, new ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
+            if (contentView == listView) {
+                wrapper.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                    @Override public void onViewAttachedToWindow(View v) {}
+                    @Override public void onViewDetachedFromWindow(View v) {
+                        wrapper.removeOnAttachStateChangeListener(this);
+                        wrapper.post(() -> {
+                            if (wrapper.isAttachedToWindow()) return;
+                            try {
+                                ViewParent wp = wrapper.getParent();
+                                wrapper.removeView(listView);
+                                if (origBg != null) {
+                                    listView.setBackground(origBg);
+                                    listView.setPadding(origPL, origPT, origPR, origPB);
+                                }
+                                if (wp instanceof ViewGroup) {
+                                    ViewGroup wpg = (ViewGroup) wp;
+                                    int wIdx = wpg.indexOfChild(wrapper);
+                                    wpg.removeView(wrapper);
+                                    if (wIdx >= 0) {
+                                        if (origLp != null) wpg.addView(listView, wIdx, origLp);
+                                        else wpg.addView(listView, wIdx);
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        });
+                    }
+                });
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void adjustPlusMenuHeight(PopupWindow popup, View contentView, ListView listView, int extraH) {
+        DisplayMetrics dm = contentView.getResources().getDisplayMetrics();
+        int maxH = Math.round(dm.heightPixels * 0.78f);
+        if (listView != null) {
+            View target = listView;
+            if (listView.getParent() instanceof View
+                    && PLUS_MENU_WRAPPER_TAG.equals(((View) listView.getParent()).getTag())) {
+                target = (View) listView.getParent();
+            }
+            adjustFixedHeight(target, extraH, maxH);
+            if (target.getParent() instanceof View && target.getParent() != contentView) {
+                adjustFixedHeight((View) target.getParent(), extraH, maxH);
+            }
+        }
+        int curH = popup.getHeight();
+        if (curH > 0) {
+            int baseH;
+            synchronized (plusPopupBaseHeights) {
+                Integer saved = plusPopupBaseHeights.get(popup);
+                if (saved == null) {
+                    saved = curH;
+                    plusPopupBaseHeights.put(popup, saved);
+                }
+                baseH = saved;
+            }
+            int want = Math.min(baseH + extraH, maxH);
+            if (want != curH && popup.isShowing()) {
+                try {
+                    popup.update(popup.getWidth() > 0 ? popup.getWidth() : -1, want);
+                } catch (Throwable ignored) {}
+            }
+        } else if (popup.isShowing()) {
+            contentView.requestLayout();
+        }
+    }
+
+    private void adjustFixedHeight(View target, int extraH, int maxH) {
+        ViewGroup.LayoutParams lp = target.getLayoutParams();
+        if (lp == null || lp.height <= 0) {
+            return;
+        }
+        int baseH;
+        synchronized (plusListBaseHeights) {
+            Integer saved = plusListBaseHeights.get(target);
+            if (saved == null) {
+                saved = lp.height;
+                plusListBaseHeights.put(target, saved);
+            }
+            baseH = saved;
+        }
+        int want = Math.min(baseH + extraH, maxH);
+        if (lp.height != want) {
+            lp.height = want;
+            target.setLayoutParams(lp);
+        }
+    }
+
+    private static boolean isWeChatPlusMenu(View root) {
+        if (root == null) return false;
+        Set<String> matched = new HashSet<>();
+        ArrayDeque<View> q = new ArrayDeque<>();
+        q.add(root);
+        int steps = 0;
+        ListView foundList = null;
+        while (!q.isEmpty() && steps < 220) {
+            View v = q.poll();
+            steps++;
+            if (PLUS_MENU_HEADER_TAG.equals(v.getTag())) continue;
+            if (v instanceof ListView && foundList == null) foundList = (ListView) v;
+            if (v instanceof TextView && ((TextView) v).getText() != null) {
+                String t = ((TextView) v).getText().toString().trim();
+                if (PLUS_MENU_KEYWORDS.contains(t)) {
+                    matched.add(t);
+                    if (matched.size() >= 2) return true;
+                }
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) v;
+                for (int i = 0; i < vg.getChildCount(); i++) q.add(vg.getChildAt(i));
+            }
+        }
+        if (foundList != null && foundList.getChildCount() == 0 && foundList.getAdapter() != null) {
+            try {
+                ListAdapter adapter = foundList.getAdapter();
+                int n = Math.min(adapter.getCount(), 10);
+                for (int i = 0; i < n; i++) {
+                    View item = adapter.getView(i, null, foundList);
+                    TextView tv = findFirstNonEmptyTextView(item);
+                    if (tv != null && tv.getText() != null) {
+                        String t = tv.getText().toString().trim();
+                        if (PLUS_MENU_KEYWORDS.contains(t)) {
+                            matched.add(t);
+                            if (matched.size() >= 2) return true;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static ListView findFirstListView(View root) {
+        if (root instanceof ListView) return (ListView) root;
+        if (!(root instanceof ViewGroup)) return null;
+        ArrayDeque<View> q = new ArrayDeque<>();
+        q.add(root);
+        int steps = 0;
+        while (!q.isEmpty() && steps < 120) {
+            View v = q.poll();
+            steps++;
+            if (v instanceof ListView) return (ListView) v;
+            if (v instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) v;
+                for (int i = 0; i < vg.getChildCount(); i++) q.add(vg.getChildAt(i));
+            }
+        }
+        return null;
+    }
+
+    private static View findSamplePlusRow(ListView listView, View contentView) {
+        if (listView != null) {
+            for (int i = 0; i < listView.getChildCount(); i++) {
+                View c = listView.getChildAt(i);
+                if (c != null && !PLUS_MENU_HEADER_TAG.equals(c.getTag())) {
+                    return c;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static TextView findFirstNonEmptyTextView(View root) {
+        if (root == null) return null;
+        ArrayDeque<View> q = new ArrayDeque<>();
+        q.add(root);
+        int steps = 0;
+        while (!q.isEmpty() && steps < 40) {
+            View v = q.poll();
+            steps++;
+            if (v instanceof TextView && ((TextView) v).getText() != null
+                    && !((TextView) v).getText().toString().trim().isEmpty()) {
+                return (TextView) v;
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) v;
+                for (int i = 0; i < vg.getChildCount(); i++) q.add(vg.getChildAt(i));
+            }
+        }
+        return null;
+    }
+
+    private static Activity unwrapActivity(Context ctx) {
+        Context cur = ctx;
+        int depth = 0;
+        while (cur instanceof ContextWrapper && depth < 8) {
+            if (cur instanceof Activity) return (Activity) cur;
+            cur = ((ContextWrapper) cur).getBaseContext();
+            depth++;
+        }
+        return cur instanceof Activity ? (Activity) cur : null;
+    }
+
+    private static Drawable createPlusSparkDrawable(Context context, int sizePx, int color) {
+        Bitmap bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        float s = sizePx / 24f;
+        canvas.scale(s, s);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setColor(color);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(1.8f);
+        p.setStrokeJoin(Paint.Join.ROUND);
+        Path star = new Path();
+        star.moveTo(12f, 3.5f);
+        star.lineTo(14.1f, 9.9f);
+        star.lineTo(20.5f, 12f);
+        star.lineTo(14.1f, 14.1f);
+        star.lineTo(12f, 20.5f);
+        star.lineTo(9.9f, 14.1f);
+        star.lineTo(3.5f, 12f);
+        star.lineTo(9.9f, 9.9f);
+        star.close();
+        canvas.drawPath(star, p);
+        BitmapDrawable d = new BitmapDrawable(context.getResources(), bmp);
+        d.setBounds(0, 0, sizePx, sizePx);
+        return d;
     }
 
     private boolean hookSettingUiLifecycle(
@@ -147,19 +765,24 @@ final class SettingsMenuHook {
             Callback callback) {
         try {
             Class<?> uiClass = Class.forName(className, false, classLoader);
-            Method onCreate = uiClass.getDeclaredMethod("onCreate", Bundle.class);
-            XposedInterface.HookHandle createHandle = module.hook(onCreate)
-                    .setId(hookId)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        Object result = chain.proceed();
-                        Object self = chain.getThisObject();
-                        if (self instanceof Activity) {
-                            scheduleSettingsEntryAttachment(module, (Activity) self, callback);
-                        }
-                        return result;
-                    });
-            handles.add(createHandle);
+            boolean hooked = false;
+            try {
+                Method onCreate = uiClass.getDeclaredMethod("onCreate", Bundle.class);
+                XposedInterface.HookHandle createHandle = module.hook(onCreate)
+                        .setId(hookId)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object result = chain.proceed();
+                            Object self = chain.getThisObject();
+                            if (self instanceof Activity) {
+                                scheduleSettingsEntryAttachment(module, (Activity) self, callback);
+                            }
+                            return result;
+                        });
+                handles.add(createHandle);
+                hooked = true;
+            } catch (NoSuchMethodException ignored) {
+            }
 
             Method onResume = findMethodInHierarchy(uiClass, "onResume");
             if (onResume != null && onResume.getDeclaringClass() != Activity.class) {
@@ -176,11 +799,14 @@ final class SettingsMenuHook {
                                 return result;
                             });
                     handles.add(resumeHandle);
+                    hooked = true;
                 } catch (Throwable ignored) {
                 }
             }
-            module.log(Log.INFO, TAG, "Hooked settings lifecycle: " + className);
-            return true;
+            if (hooked) {
+                module.log(Log.INFO, TAG, "Hooked settings lifecycle: " + className);
+            }
+            return hooked;
         } catch (ClassNotFoundException ignored) {
             return false;
         } catch (Throwable t) {
@@ -201,37 +827,113 @@ final class SettingsMenuHook {
 
     private void scheduleSettingsEntryAttachment(
             XposedModule module, Activity activity, Callback callback) {
-        if (!isTargetSettingsActivity(activity) || activity.getWindow() == null) {
+        if (!mayHostRootSettings(activity) || activity.getWindow() == null) {
             return;
         }
         View decor = activity.getWindow().getDecorView();
-        decor.post(() -> tryAttachSettingsEntry(module, activity, callback, true));
-        decor.postDelayed(() -> {
-            View content = activity.findViewById(android.R.id.content);
-            if (content != null && content.findViewWithTag(ENTRY_TAG) == null) {
-                tryAttachSettingsEntry(module, activity, callback, true);
+        synchronized (pendingSettingsScans) {
+            List<Runnable> prev = pendingSettingsScans.remove(decor);
+            if (prev != null) {
+                for (Runnable r : prev) {
+                    decor.removeCallbacks(r);
+                }
             }
-        }, 200L);
+            List<Runnable> next = new ArrayList<>(4);
+            Runnable r0 = () -> tryAttachSettingsEntry(module, activity, callback, false);
+            Runnable r1 = () -> {
+                if (decor.findViewWithTag(ENTRY_TAG) == null) {
+                    tryAttachSettingsEntry(module, activity, callback, false);
+                }
+            };
+            Runnable r2 = () -> {
+                if (decor.findViewWithTag(ENTRY_TAG) == null) {
+                    tryAttachSettingsEntry(module, activity, callback, true);
+                }
+            };
+            Runnable r3 = () -> {
+                if (decor.findViewWithTag(ENTRY_TAG) == null) {
+                    tryAttachSettingsEntry(module, activity, callback, true);
+                }
+            };
+            next.add(r0);
+            next.add(r1);
+            next.add(r2);
+            next.add(r3);
+            pendingSettingsScans.put(decor, next);
+            decor.post(r0);
+            decor.postDelayed(r1, 250L);
+            decor.postDelayed(r2, 550L);
+            decor.postDelayed(r3, 1000L);
+        }
     }
 
-    private static boolean isTargetSettingsActivity(Activity activity) {
+    private static boolean mayHostRootSettings(Activity activity) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             return false;
         }
         String name = activity.getClass().getName();
-        return CLS_MAIN_SETTINGS_UI.equals(name) || CLS_LEGACY_SETTINGS_UI.equals(name);
+        return CLS_MAIN_SETTINGS_UI.equals(name)
+                || CLS_LEGACY_SETTINGS_UI.equals(name)
+                || name.startsWith("com.tencent.mm.plugin.setting.ui.")
+                || name.contains(".vas.")
+                || name.toLowerCase(Locale.US).contains("setting");
+    }
+
+    private static boolean isConfirmedRootSettingsPage(Activity activity, View root) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return false;
+        }
+        String name = activity.getClass().getName();
+        if (CLS_MAIN_SETTINGS_UI.equals(name) || CLS_LEGACY_SETTINGS_UI.equals(name)) {
+            return true;
+        }
+        if (root == null) {
+            return false;
+        }
+        Set<String> matchedTabs = new HashSet<>();
+        Set<String> matchedSettings = new HashSet<>();
+        ArrayDeque<View> queue = new ArrayDeque<>();
+        queue.add(root);
+        int steps = 0;
+        while (!queue.isEmpty() && steps < 450) {
+            View v = queue.poll();
+            steps++;
+            if (v instanceof TextView && v.getVisibility() == View.VISIBLE) {
+                CharSequence cs = ((TextView) v).getText();
+                if (cs != null) {
+                    String text = cs.toString().trim();
+                    if (HOME_TAB_TITLES.contains(text)) {
+                        matchedTabs.add(text);
+                    }
+                    if (ROOT_SETTINGS_KEYWORDS.contains(text)) {
+                        matchedSettings.add(text);
+                    }
+                }
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) v;
+                for (int i = 0; i < vg.getChildCount(); i++) {
+                    queue.add(vg.getChildAt(i));
+                }
+            }
+        }
+        return matchedTabs.size() < 4 && matchedSettings.size() >= 3;
     }
 
     private void tryAttachSettingsEntry(
             XposedModule module, Activity activity, Callback callback, boolean allowFallback) {
-        if (!isTargetSettingsActivity(activity)) {
+        if (!mayHostRootSettings(activity)) {
             return;
         }
         View content = activity.findViewById(android.R.id.content);
         if (content == null) {
-            if (allowFallback) {
+            String name = activity.getClass().getName();
+            if (allowFallback && (CLS_MAIN_SETTINGS_UI.equals(name) || CLS_LEGACY_SETTINGS_UI.equals(name))) {
                 attachActionBarFallbackMenu(module, activity, callback);
             }
+            return;
+        }
+        if (!isConfirmedRootSettingsPage(activity, content)) {
             return;
         }
 
@@ -246,7 +948,9 @@ final class SettingsMenuHook {
         boolean inserted = tryInsertEntryIntoSettingsLayout(content, entryRow);
         if (inserted) {
             clearActionBarFallbackMenu(activity);
-            module.log(Log.INFO, TAG, "Inserted settings list entry on " + activity.getClass().getName());
+            if (module != null) {
+                module.log(Log.INFO, TAG, "Inserted settings list entry on " + activity.getClass().getName());
+            }
         } else if (allowFallback) {
             attachActionBarFallbackMenu(module, activity, callback);
         }
@@ -293,6 +997,40 @@ final class SettingsMenuHook {
             } catch (Throwable ignored) {
             }
         }
+
+        // Priority 4: Insert directly above listLike in its parent LinearLayout or wrapped FrameLayout
+        if (listLike != null && listLike.getParent() instanceof ViewGroup) {
+            ViewGroup origParent = (ViewGroup) listLike.getParent();
+            if (!isToolbarDescendant(origParent)) {
+                int idx = origParent.indexOfChild(listLike);
+                if (idx >= 0) {
+                    if (origParent instanceof LinearLayout
+                            && ((LinearLayout) origParent).getOrientation() == LinearLayout.VERTICAL) {
+                        origParent.addView(entryRow, idx, new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                        this.entryPlaceDiag = "已嵌入列表上方(LinearLayout)";
+                        return true;
+                    } else if (origParent instanceof FrameLayout) {
+                        ViewGroup.LayoutParams origLp = listLike.getLayoutParams();
+                        origParent.removeViewAt(idx);
+                        LinearLayout wrapper = new LinearLayout(content.getContext());
+                        wrapper.setOrientation(LinearLayout.VERTICAL);
+                        wrapper.addView(entryRow, new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                        wrapper.addView(listLike, new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                        if (origLp != null) {
+                            origParent.addView(wrapper, idx, origLp);
+                        } else {
+                            origParent.addView(wrapper, idx, new ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                        }
+                        this.entryPlaceDiag = "已嵌入列表上方(Wrapper)";
+                        return true;
+                    }
+                }
+            }
+        }
         return false;
     }
 
@@ -309,7 +1047,7 @@ final class SettingsMenuHook {
             if (parentName.contains("ActionBar") || parentName.contains("Toolbar")) {
                 return false;
             }
-            if (isAncestorOrSelf(parent, listLike)) {
+            if (isAncestorOrSelf(parent, listLike) || isAncestorOrSelf(listLike, parent)) {
                 return false;
             }
             if (parent instanceof LinearLayout
@@ -791,6 +1529,49 @@ final class SettingsMenuHook {
                     diceRpsSummaryTv.setText(callback.getDiceRpsCompactSummary());
                 }));
         featureCard.addView(diceConfigRow);
+        featureCard.addView(createHairline(activity, dividerColor, density));
+
+        TextView bottomTabSummaryTv = new TextView(activity);
+        bottomTabSummaryTv.setMaxWidth(Math.round(145f * density));
+        bottomTabSummaryTv.setSingleLine(true);
+        bottomTabSummaryTv.setEllipsize(TextUtils.TruncateAt.END);
+
+        SwitchRowHolder bottomTabHolder = createSwitchRowWithRef(
+                activity,
+                "底栏净化",
+                "隐藏「发现」「通讯录」或整个底栏，靠左右滑动切换",
+                callback.isBottomTabPurifyEnabled(),
+                checked -> {
+                    callback.setBottomTabPurifyConfig(
+                            activity,
+                            checked,
+                            callback.isBottomTabHideDiscover(),
+                            callback.isBottomTabHideContacts(),
+                            callback.isBottomTabHideAll());
+                    bottomTabSummaryTv.setText(callback.getBottomTabCompactSummary());
+                });
+        featureCard.addView(bottomTabHolder.rowView);
+        featureCard.addView(createHairline(activity, dividerColor, density));
+
+        View bottomTabConfigRow = createConfigSubRow(
+                activity,
+                "选择要隐藏的底栏项",
+                bottomTabSummaryTv,
+                callback.getBottomTabCompactSummary(),
+                "配置 ›",
+                () -> showBottomTabConfigDialog(activity, callback, () -> {
+                    bottomTabHolder.switchView.setChecked(callback.isBottomTabPurifyEnabled());
+                    bottomTabSummaryTv.setText(callback.getBottomTabCompactSummary());
+                }));
+        featureCard.addView(bottomTabConfigRow);
+        featureCard.addView(createHairline(activity, dividerColor, density));
+
+        featureCard.addView(createSwitchRow(
+                activity,
+                "首页「＋」菜单入口",
+                "在微信首页右上角「＋」菜单显示快捷入口",
+                callback.isPlusMenuEntryEnabled(),
+                checked -> callback.setPlusMenuEntryEnabled(activity, checked)));
 
         scrollView.addView(featureCard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1241,48 +2022,207 @@ final class SettingsMenuHook {
     }
 
     private void showAntiRevokeTipDialog(Activity activity, Callback callback, TextView previewTv) {
-        if (activity == null || activity.isFinishing()) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             return;
         }
-        float density = activity.getResources().getDisplayMetrics().density;
-        LinearLayout box = new LinearLayout(activity);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(Math.round(20f * density), Math.round(10f * density),
-                Math.round(20f * density), Math.round(4f * density));
+        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        float density = dm.density;
+        boolean isNight = isNightMode(activity);
+
+        int outerBg = isNight ? 0xFF232325 : 0xFFFFFFFF;
+        int cardBg = isNight ? 0xFF2D2F34 : 0xFFF7F8FA;
+        int cardBorder = isNight ? 0xFF3C3F46 : 0xFFEAECEF;
+        int inputBg = isNight ? 0xFF23252A : 0xFFFFFFFF;
+        int inputBorder = isNight ? 0xFF3C3F46 : 0xFFD8DCE3;
+        int titleColor = isNight ? 0xFFF2F2F2 : 0xFF181818;
+        int subtitleColor = isNight ? 0xFF8E929B : 0xFF8A8F99;
+        int closeBg = isNight ? 0xFF34353A : 0xFFF2F3F5;
+        int closePressed = isNight ? 0xFF42444A : 0xFFE4E6EA;
+        int closeText = isNight ? 0xFFB0B3B8 : 0xFF666666;
+        int secondaryBg = isNight ? 0xFF313339 : 0xFFF2F3F5;
+        int secondaryPressed = isNight ? 0xFF3C3E45 : 0xFFE6E8EC;
+        int secondaryText = isNight ? 0xFFE0E2E6 : 0xFF33363B;
+        int accentGreen = isNight ? 0xFF36D983 : 0xFF07C160;
+        int accentSoft = isNight ? 0xFF183626 : 0xFFE8F8EF;
+
+        int pad20 = Math.round(20f * density);
+        int pad18 = Math.round(18f * density);
+        int radius22 = Math.round(22f * density);
+        int radius16 = Math.round(16f * density);
+        int radius12 = Math.round(12f * density);
+        int radius20 = Math.round(20f * density);
+        int stroke1 = Math.max(1, Math.round(density));
+
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.setCancelable(true);
+
+        LinearLayout outerCard = new LinearLayout(activity);
+        outerCard.setOrientation(LinearLayout.VERTICAL);
+        outerCard.setPadding(pad20, pad18, pad20, pad20);
+        outerCard.setBackground(createRoundRectDrawable(outerBg, radius22));
+
+        LinearLayout headerRow = new LinearLayout(activity);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView titleTv = new TextView(activity);
+        titleTv.setText("防撤回提示文案");
+        titleTv.setTextSize(18f);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setTextColor(titleColor);
+        headerRow.addView(titleTv, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        int closeSize = Math.round(30f * density);
+        TextView closeBtn = new TextView(activity);
+        closeBtn.setText("✕");
+        closeBtn.setTextSize(14f);
+        closeBtn.setTextColor(closeText);
+        closeBtn.setGravity(Gravity.CENTER);
+        closeBtn.setClickable(true);
+        closeBtn.setFocusable(true);
+        closeBtn.setBackground(createPillSelector(closeBg, closePressed, closeSize / 2f));
+        closeBtn.setOnClickListener(v -> dialog.dismiss());
+        headerRow.addView(closeBtn, new LinearLayout.LayoutParams(closeSize, closeSize));
+        outerCard.addView(headerRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView hintTv = new TextView(activity);
-        hintTv.setText("支持 {type} 占位符，将自动替换为“图片/语音/视频/表情/卡片/文件”等类型");
-        hintTv.setTextSize(12.5f);
-        hintTv.setTextColor(isNightMode(activity) ? 0xFF9EA4AE : 0xFF666B75);
+        hintTv.setText("用 {type} 自动替换为消息类型（如图片、语音、视频、表情、卡片/文件）。");
+        hintTv.setTextSize(12f);
+        hintTv.setTextColor(subtitleColor);
+        hintTv.setPadding(Math.round(12f * density), Math.round(10f * density),
+                Math.round(12f * density), Math.round(10f * density));
+        hintTv.setBackground(createRoundBorderDrawable(cardBg, cardBorder, stroke1, radius16));
         LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hintLp.bottomMargin = Math.round(10f * density);
-        box.addView(hintTv, hintLp);
+        hintLp.topMargin = Math.round(10f * density);
+        hintLp.bottomMargin = Math.round(12f * density);
+        outerCard.addView(hintTv, hintLp);
 
         EditText input = new EditText(activity);
         input.setText(callback.getAntiRevokeTipTemplate());
         input.setSelection(input.getText().length());
         input.setSingleLine(false);
+        input.setMinLines(2);
         input.setMaxLines(4);
-        box.addView(input, new LinearLayout.LayoutParams(
+        input.setTextSize(14.5f);
+        input.setTextColor(titleColor);
+        input.setHintTextColor(subtitleColor);
+        input.setGravity(Gravity.TOP | Gravity.START);
+        input.setPadding(Math.round(14f * density), Math.round(12f * density),
+                Math.round(14f * density), Math.round(12f * density));
+        StateListDrawable inputBgState = new StateListDrawable();
+        inputBgState.addState(
+                new int[] { android.R.attr.state_focused },
+                createRoundBorderDrawable(inputBg, accentGreen, stroke1, radius12));
+        inputBgState.addState(
+                new int[0],
+                createRoundBorderDrawable(inputBg, inputBorder, stroke1, radius12));
+        input.setBackground(inputBgState);
+        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        inputLp.bottomMargin = Math.round(10f * density);
+        outerCard.addView(input, inputLp);
+
+        LinearLayout chipRow = new LinearLayout(activity);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams chipRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        chipRowLp.bottomMargin = Math.round(16f * density);
+
+        String[][] presets = {
+                { "+ {type}", null },
+                { "默认", AntiRevokeHook.DEFAULT_TIP_TEMPLATE },
+                { "简洁", "对方撤回了一条{type}消息" },
+                { "俏皮", "抓到一条{type}撤回" }
+        };
+        float[] chipWeights = { 1.45f, 1.0f, 1.0f, 1.0f };
+        int chipH = Math.round(32f * density);
+        for (int i = 0; i < presets.length; i++) {
+            final String label = presets[i][0];
+            final String tpl = presets[i][1];
+            TextView chip = new TextView(activity);
+            chip.setText(label);
+            chip.setTextSize(12f);
+            chip.setTypeface(Typeface.DEFAULT_BOLD);
+            chip.setSingleLine(true);
+            chip.setGravity(Gravity.CENTER);
+            chip.setTextColor(i == 0 ? accentGreen : secondaryText);
+            chip.setBackground(createPillSelector(
+                    i == 0 ? accentSoft : secondaryBg, secondaryPressed, Math.round(10f * density)));
+            chip.setClickable(true);
+            chip.setFocusable(true);
+            chip.setOnClickListener(v -> {
+                if (tpl == null) {
+                    int s = Math.max(0, input.getSelectionStart());
+                    int e = Math.max(0, input.getSelectionEnd());
+                    input.getText().replace(Math.min(s, e), Math.max(s, e), "{type}");
+                } else {
+                    input.setText(tpl);
+                    input.setSelection(tpl.length());
+                }
+            });
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, chipH, chipWeights[i]);
+            if (i < presets.length - 1) {
+                clp.rightMargin = Math.round(6f * density);
+            }
+            chipRow.addView(chip, clp);
+        }
+        outerCard.addView(chipRow, chipRowLp);
+
+        LinearLayout btnRow = new LinearLayout(activity);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        int btnH = Math.round(42f * density);
+
+        TextView cancelBtn = new TextView(activity);
+        cancelBtn.setText("取消");
+        cancelBtn.setTextSize(14f);
+        cancelBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        cancelBtn.setTextColor(secondaryText);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setClickable(true);
+        cancelBtn.setFocusable(true);
+        cancelBtn.setBackground(createPillSelector(secondaryBg, secondaryPressed, radius20));
+        cancelBtn.setOnClickListener(v -> dialog.dismiss());
+        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(0, btnH, 1f);
+        cancelLp.rightMargin = Math.round(10f * density);
+        btnRow.addView(cancelBtn, cancelLp);
+
+        TextView saveBtn = new TextView(activity);
+        saveBtn.setText("保存");
+        saveBtn.setTextSize(14.5f);
+        saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        saveBtn.setTextColor(Color.WHITE);
+        saveBtn.setGravity(Gravity.CENTER);
+        saveBtn.setClickable(true);
+        saveBtn.setFocusable(true);
+        saveBtn.setBackground(createPillSelector(0xFF07C160, 0xFF06AD56, radius20));
+        saveBtn.setOnClickListener(v -> {
+            String val = input.getText().toString().trim();
+            callback.setAntiRevokeTipTemplate(activity, val);
+            if (previewTv != null) {
+                previewTv.setText(callback.getAntiRevokeTipTemplate());
+            }
+            Toast.makeText(activity, "已保存防撤回提示文案", Toast.LENGTH_SHORT).show();
+            dialog.dismiss();
+        });
+        btnRow.addView(saveBtn, new LinearLayout.LayoutParams(0, btnH, 1.2f));
+        outerCard.addView(btnRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        new AlertDialog.Builder(activity)
-                .setTitle("自定义防撤回提示文案")
-                .setView(box)
-                .setPositiveButton("保存", (d, w) -> {
-                    String val = input.getText().toString().trim();
-                    callback.setAntiRevokeTipTemplate(activity, val);
-                    previewTv.setText(callback.getAntiRevokeTipTemplate());
-                    Toast.makeText(activity, "已保存防撤回提示文案", Toast.LENGTH_SHORT).show();
-                })
-                .setNeutralButton("恢复默认", (d, w) -> {
-                    callback.setAntiRevokeTipTemplate(activity, AntiRevokeHook.DEFAULT_TIP_TEMPLATE);
-                    previewTv.setText(callback.getAntiRevokeTipTemplate());
-                    Toast.makeText(activity, "已恢复默认提示文案", Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        dialog.setContentView(outerCard);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int dialogWidth = Math.min(Math.round(dm.widthPixels * 0.90f), Math.round(396f * density));
+            window.setLayout(dialogWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
+            window.setGravity(Gravity.CENTER);
+        }
+        dialog.show();
     }
 
     private void showDiceRpsSettingsDialog(Activity activity, Callback callback, Runnable onSaved) {
@@ -1563,32 +2503,437 @@ final class SettingsMenuHook {
         dialog.show();
     }
 
+    private void showBottomTabConfigDialog(Activity activity, Callback callback, Runnable onSaved) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        float density = dm.density;
+        boolean isNight = isNightMode(activity);
+
+        int outerBg = isNight ? 0xFF232325 : 0xFFFFFFFF;
+        int cardBg = isNight ? 0xFF2D2F34 : 0xFFF7F8FA;
+        int cardBorder = isNight ? 0xFF3C3F46 : 0xFFEAECEF;
+        int dividerColor = isNight ? 0xFF3B3D44 : 0xFFEBEDF0;
+        int titleColor = isNight ? 0xFFF2F2F2 : 0xFF181818;
+        int subtitleColor = isNight ? 0xFF8E929B : 0xFF8A8F99;
+        int closeBg = isNight ? 0xFF34353A : 0xFFF2F3F5;
+        int closePressed = isNight ? 0xFF42444A : 0xFFE4E6EA;
+        int closeText = isNight ? 0xFFB0B3B8 : 0xFF666666;
+        int secondaryBg = isNight ? 0xFF313339 : 0xFFF2F3F5;
+        int secondaryPressed = isNight ? 0xFF3C3E45 : 0xFFE6E8EC;
+        int secondaryText = isNight ? 0xFFE0E2E6 : 0xFF33363B;
+
+        int pad20 = Math.round(20f * density);
+        int pad18 = Math.round(18f * density);
+        int radius22 = Math.round(22f * density);
+        int radius16 = Math.round(16f * density);
+        int radius20 = Math.round(20f * density);
+        int stroke1 = Math.max(1, Math.round(density));
+
+        final boolean[] hideDiscover = { callback.isBottomTabHideDiscover() };
+        final boolean[] hideContacts = { callback.isBottomTabHideContacts() };
+        final boolean[] hideAll = { callback.isBottomTabHideAll() };
+
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.setCancelable(true);
+
+        LinearLayout outerCard = new LinearLayout(activity);
+        outerCard.setOrientation(LinearLayout.VERTICAL);
+        outerCard.setPadding(pad20, pad18, pad20, pad20);
+        outerCard.setBackground(createRoundRectDrawable(outerBg, radius22));
+
+        LinearLayout headerRow = new LinearLayout(activity);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView titleTv = new TextView(activity);
+        titleTv.setText("底栏净化配置");
+        titleTv.setTextSize(18f);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setTextColor(titleColor);
+        headerRow.addView(titleTv, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        int closeSize = Math.round(30f * density);
+        TextView closeBtn = new TextView(activity);
+        closeBtn.setText("✕");
+        closeBtn.setTextSize(14f);
+        closeBtn.setTextColor(closeText);
+        closeBtn.setGravity(Gravity.CENTER);
+        closeBtn.setClickable(true);
+        closeBtn.setFocusable(true);
+        closeBtn.setBackground(createPillSelector(closeBg, closePressed, closeSize / 2f));
+        closeBtn.setOnClickListener(v -> dialog.dismiss());
+        headerRow.addView(closeBtn, new LinearLayout.LayoutParams(closeSize, closeSize));
+        outerCard.addView(headerRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView subTv = new TextView(activity);
+        subTv.setText("不会单独隐藏「微信」和「我」；隐藏后仍支持原生左右滑动切换页面。");
+        subTv.setTextSize(12f);
+        subTv.setTextColor(subtitleColor);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = Math.round(4f * density);
+        subLp.bottomMargin = Math.round(12f * density);
+        outerCard.addView(subTv, subLp);
+
+        LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(createRoundBorderDrawable(cardBg, cardBorder, stroke1, radius16));
+
+        SwitchRowHolder discoverRow = createSwitchRowWithRef(
+                activity, "隐藏「发现」", "收起底栏的发现入口", hideDiscover[0],
+                checked -> hideDiscover[0] = checked);
+        SwitchRowHolder contactsRow = createSwitchRowWithRef(
+                activity, "隐藏「通讯录」", "收起底栏的通讯录入口", hideContacts[0],
+                checked -> hideContacts[0] = checked);
+        SwitchRowHolder allRow = createSwitchRowWithRef(
+                activity, "隐藏整个底栏（左右滑动切换）", "完全移除底部标签栏，保留原生滑屏切换", hideAll[0],
+                checked -> {
+                    hideAll[0] = checked;
+                    float alpha = checked ? 0.45f : 1f;
+                    discoverRow.rowView.setAlpha(alpha);
+                    contactsRow.rowView.setAlpha(alpha);
+                    discoverRow.switchView.setEnabled(!checked);
+                    contactsRow.switchView.setEnabled(!checked);
+                    discoverRow.rowView.setEnabled(!checked);
+                    contactsRow.rowView.setEnabled(!checked);
+                });
+        float initAlpha = hideAll[0] ? 0.45f : 1f;
+        discoverRow.rowView.setAlpha(initAlpha);
+        contactsRow.rowView.setAlpha(initAlpha);
+        discoverRow.switchView.setEnabled(!hideAll[0]);
+        contactsRow.switchView.setEnabled(!hideAll[0]);
+        discoverRow.rowView.setEnabled(!hideAll[0]);
+        contactsRow.rowView.setEnabled(!hideAll[0]);
+
+        card.addView(discoverRow.rowView);
+        card.addView(createHairline(activity, dividerColor, density));
+        card.addView(contactsRow.rowView);
+        card.addView(createHairline(activity, dividerColor, density));
+        card.addView(allRow.rowView);
+        outerCard.addView(card, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout btnRow = new LinearLayout(activity);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnRowLp.topMargin = Math.round(14f * density);
+        int btnH = Math.round(42f * density);
+
+        TextView cancelBtn = new TextView(activity);
+        cancelBtn.setText("取消");
+        cancelBtn.setTextSize(14f);
+        cancelBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        cancelBtn.setTextColor(secondaryText);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setClickable(true);
+        cancelBtn.setFocusable(true);
+        cancelBtn.setBackground(createPillSelector(secondaryBg, secondaryPressed, radius20));
+        cancelBtn.setOnClickListener(v -> dialog.dismiss());
+        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(0, btnH, 1f);
+        cancelLp.rightMargin = Math.round(10f * density);
+        btnRow.addView(cancelBtn, cancelLp);
+
+        TextView saveBtn = new TextView(activity);
+        saveBtn.setText("保存并启用");
+        saveBtn.setTextSize(14.5f);
+        saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        saveBtn.setTextColor(Color.WHITE);
+        saveBtn.setGravity(Gravity.CENTER);
+        saveBtn.setClickable(true);
+        saveBtn.setFocusable(true);
+        saveBtn.setBackground(createPillSelector(0xFF07C160, 0xFF06AD56, radius20));
+        saveBtn.setOnClickListener(v -> {
+            callback.setBottomTabPurifyConfig(activity, true, hideDiscover[0], hideContacts[0], hideAll[0]);
+            if (onSaved != null) {
+                onSaved.run();
+            }
+            dialog.dismiss();
+            Toast.makeText(activity, "已保存底栏净化设置，返回首页生效", Toast.LENGTH_SHORT).show();
+        });
+        btnRow.addView(saveBtn, new LinearLayout.LayoutParams(0, btnH, 1.2f));
+        outerCard.addView(btnRow, btnRowLp);
+
+        dialog.setContentView(outerCard);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int dialogWidth = Math.min(Math.round(dm.widthPixels * 0.90f), Math.round(396f * density));
+            window.setLayout(dialogWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
+            window.setGravity(Gravity.CENTER);
+        }
+        dialog.show();
+    }
+
+    static void showRoundedChoiceDialog(
+            Activity activity,
+            String title,
+            String[] items,
+            String neutralLabel,
+            Runnable onNeutral,
+            IntConsumer onSelected) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed() || items == null) {
+            return;
+        }
+        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        float density = dm.density;
+        boolean isNight = isNightMode(activity);
+
+        int outerBg = isNight ? 0xFF232325 : 0xFFFFFFFF;
+        int cardBg = isNight ? 0xFF2D2F34 : 0xFFF7F8FA;
+        int cardBorder = isNight ? 0xFF3C3F46 : 0xFFEAECEF;
+        int dividerColor = isNight ? 0xFF3B3D44 : 0xFFEBEDF0;
+        int titleColor = isNight ? 0xFFF2F2F2 : 0xFF181818;
+        int rowPressed = isNight ? 0xFF363840 : 0xFFEDEFF3;
+        int secondaryBg = isNight ? 0xFF313339 : 0xFFF2F3F5;
+        int secondaryPressed = isNight ? 0xFF3C3E45 : 0xFFE6E8EC;
+        int secondaryText = isNight ? 0xFFE0E2E6 : 0xFF33363B;
+        int accentBg = isNight ? 0xFF183626 : 0xFFE8F8EF;
+        int accentText = isNight ? 0xFF36D983 : 0xFF07C160;
+
+        int pad20 = Math.round(20f * density);
+        int pad18 = Math.round(18f * density);
+        int radius22 = Math.round(22f * density);
+        int radius16 = Math.round(16f * density);
+        int radius20 = Math.round(20f * density);
+        int stroke1 = Math.max(1, Math.round(density));
+
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.setCancelable(true);
+
+        LinearLayout outerCard = new LinearLayout(activity);
+        outerCard.setOrientation(LinearLayout.VERTICAL);
+        outerCard.setPadding(pad20, pad18, pad20, pad20);
+        outerCard.setBackground(createRoundRectDrawable(outerBg, radius22));
+
+        TextView titleTv = new TextView(activity);
+        titleTv.setText(title);
+        titleTv.setTextSize(18f);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setTextColor(titleColor);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleLp.bottomMargin = Math.round(12f * density);
+        outerCard.addView(titleTv, titleLp);
+
+        LinearLayout listCard = new LinearLayout(activity);
+        listCard.setOrientation(LinearLayout.VERTICAL);
+        listCard.setBackground(createRoundBorderDrawable(cardBg, cardBorder, stroke1, radius16));
+        for (int i = 0; i < items.length; i++) {
+            if (i > 0) {
+                listCard.addView(createHairline(activity, dividerColor, density));
+            }
+            final int idx = i;
+            TextView itemTv = new TextView(activity);
+            itemTv.setText(items[i]);
+            itemTv.setTextSize(15.5f);
+            itemTv.setTextColor(titleColor);
+            itemTv.setGravity(Gravity.CENTER_VERTICAL);
+            itemTv.setPadding(Math.round(16f * density), Math.round(13f * density),
+                    Math.round(16f * density), Math.round(13f * density));
+            itemTv.setBackground(createColorSelector(Color.TRANSPARENT, rowPressed));
+            itemTv.setClickable(true);
+            itemTv.setFocusable(true);
+            itemTv.setOnClickListener(v -> {
+                dialog.dismiss();
+                if (onSelected != null) {
+                    onSelected.accept(idx);
+                }
+            });
+            listCard.addView(itemTv, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        outerCard.addView(listCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout btnRow = new LinearLayout(activity);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnRowLp.topMargin = Math.round(14f * density);
+        int btnH = Math.round(42f * density);
+
+        if (neutralLabel != null && onNeutral != null) {
+            TextView neutralBtn = new TextView(activity);
+            neutralBtn.setText(neutralLabel);
+            neutralBtn.setTextSize(14f);
+            neutralBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            neutralBtn.setTextColor(accentText);
+            neutralBtn.setGravity(Gravity.CENTER);
+            neutralBtn.setClickable(true);
+            neutralBtn.setFocusable(true);
+            neutralBtn.setBackground(createPillSelector(accentBg, secondaryPressed, radius20));
+            neutralBtn.setOnClickListener(v -> {
+                dialog.dismiss();
+                onNeutral.run();
+            });
+            LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(0, btnH, 1f);
+            nLp.rightMargin = Math.round(10f * density);
+            btnRow.addView(neutralBtn, nLp);
+        }
+
+        TextView cancelBtn = new TextView(activity);
+        cancelBtn.setText("取消");
+        cancelBtn.setTextSize(14f);
+        cancelBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        cancelBtn.setTextColor(secondaryText);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setClickable(true);
+        cancelBtn.setFocusable(true);
+        cancelBtn.setBackground(createPillSelector(secondaryBg, secondaryPressed, radius20));
+        cancelBtn.setOnClickListener(v -> dialog.dismiss());
+        btnRow.addView(cancelBtn, new LinearLayout.LayoutParams(0, btnH, 1f));
+        outerCard.addView(btnRow, btnRowLp);
+
+        dialog.setContentView(outerCard);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int dialogWidth = Math.min(Math.round(dm.widthPixels * 0.86f), Math.round(360f * density));
+            window.setLayout(dialogWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
+            window.setGravity(Gravity.CENTER);
+        }
+        dialog.show();
+    }
+
     private void showDetailedStatusDialog(Activity activity, Callback callback) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        String lastPageHint = (entryPlaceDiag.startsWith("待打开设置页") || "未挂载".equals(entryPlaceDiag))
+                && !TextUtils.isEmpty(lastObservedActivitySimpleName)
+                ? ", 最近页:" + lastObservedActivitySimpleName
+                : "";
+        final String entryDiagLine = entryPlaceDiag + lastPageHint
+                + "（+号菜单：" + (plusMenuHooked ? "已挂" : "未挂") + "）";
         final String message = "模块版本：" + VERSION_LABEL + " (libxposed API 102)\n"
-                + "设置入口：" + entryPlaceDiag + "\n"
+                + "设置入口：" + entryDiagLine + "\n"
                 + "当前进程：" + callback.getProcessName() + "\n"
                 + "微信版本：" + callback.getWeChatVersionDesc() + "\n"
                 + "DexKit 缓存：" + callback.getDexCacheDiag() + "\n\n"
                 + callback.getStatusSummary();
 
-        new AlertDialog.Builder(activity)
-                .setTitle("运行状态详情")
-                .setMessage(message)
-                .setPositiveButton("确定", null)
-                .setNeutralButton("复制脱敏诊断", (dialog, which) -> {
-                    try {
-                        ClipboardManager cm =
-                                (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
-                        if (cm != null) {
-                            String sanitized = "设置入口：" + entryPlaceDiag + "\n"
-                                    + callback.getSanitizedDiagSummary();
-                            cm.setPrimaryClip(ClipData.newPlainText("WxHelperLiteDiag", sanitized));
-                            Toast.makeText(activity, "已复制脱敏诊断信息到剪贴板", Toast.LENGTH_SHORT).show();
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                })
-                .show();
+        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        float density = dm.density;
+        boolean isNight = isNightMode(activity);
+
+        int outerBg = isNight ? 0xFF232325 : 0xFFFFFFFF;
+        int cardBg = isNight ? 0xFF2D2F34 : 0xFFF7F8FA;
+        int cardBorder = isNight ? 0xFF3C3F46 : 0xFFEAECEF;
+        int titleColor = isNight ? 0xFFF2F2F2 : 0xFF181818;
+        int textColor = isNight ? 0xFFE4E6EA : 0xFF22252A;
+        int accentBg = isNight ? 0xFF183626 : 0xFFE8F8EF;
+        int accentText = isNight ? 0xFF36D983 : 0xFF07C160;
+        int secondaryPressed = isNight ? 0xFF3C3E45 : 0xFFE6E8EC;
+
+        int pad20 = Math.round(20f * density);
+        int pad18 = Math.round(18f * density);
+        int radius22 = Math.round(22f * density);
+        int radius16 = Math.round(16f * density);
+        int radius20 = Math.round(20f * density);
+        int stroke1 = Math.max(1, Math.round(density));
+
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.setCancelable(true);
+
+        LinearLayout outerCard = new LinearLayout(activity);
+        outerCard.setOrientation(LinearLayout.VERTICAL);
+        outerCard.setPadding(pad20, pad18, pad20, pad20);
+        outerCard.setBackground(createRoundRectDrawable(outerBg, radius22));
+
+        TextView titleTv = new TextView(activity);
+        titleTv.setText("运行状态详情");
+        titleTv.setTextSize(18f);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setTextColor(titleColor);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleLp.bottomMargin = Math.round(12f * density);
+        outerCard.addView(titleTv, titleLp);
+
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setVerticalScrollBarEnabled(false);
+        TextView msgTv = new TextView(activity);
+        msgTv.setText(message);
+        msgTv.setTextSize(13f);
+        msgTv.setTextColor(textColor);
+        msgTv.setLineSpacing(Math.round(3f * density), 1f);
+        msgTv.setTextIsSelectable(true);
+        msgTv.setPadding(Math.round(14f * density), Math.round(12f * density),
+                Math.round(14f * density), Math.round(12f * density));
+        msgTv.setBackground(createRoundBorderDrawable(cardBg, cardBorder, stroke1, radius16));
+        scroll.addView(msgTv, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.round(Math.min(dm.heightPixels * 0.50f, 360f * density)));
+        outerCard.addView(scroll, scrollLp);
+
+        LinearLayout btnRow = new LinearLayout(activity);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnRowLp.topMargin = Math.round(14f * density);
+        int btnH = Math.round(42f * density);
+
+        TextView copyBtn = new TextView(activity);
+        copyBtn.setText("复制脱敏诊断");
+        copyBtn.setTextSize(14f);
+        copyBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        copyBtn.setTextColor(accentText);
+        copyBtn.setGravity(Gravity.CENTER);
+        copyBtn.setClickable(true);
+        copyBtn.setFocusable(true);
+        copyBtn.setBackground(createPillSelector(accentBg, secondaryPressed, radius20));
+        copyBtn.setOnClickListener(v -> {
+            try {
+                ClipboardManager cm =
+                        (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    String sanitized = "设置入口：" + entryDiagLine + "\n"
+                            + callback.getSanitizedDiagSummary();
+                    cm.setPrimaryClip(ClipData.newPlainText("WxHelperLiteDiag", sanitized));
+                    Toast.makeText(activity, "已复制脱敏诊断信息到剪贴板", Toast.LENGTH_SHORT).show();
+                }
+            } catch (Throwable ignored) {
+            }
+            dialog.dismiss();
+        });
+        LinearLayout.LayoutParams copyLp = new LinearLayout.LayoutParams(0, btnH, 1f);
+        copyLp.rightMargin = Math.round(10f * density);
+        btnRow.addView(copyBtn, copyLp);
+
+        TextView okBtn = new TextView(activity);
+        okBtn.setText("确定");
+        okBtn.setTextSize(14.5f);
+        okBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        okBtn.setTextColor(Color.WHITE);
+        okBtn.setGravity(Gravity.CENTER);
+        okBtn.setClickable(true);
+        okBtn.setFocusable(true);
+        okBtn.setBackground(createPillSelector(0xFF07C160, 0xFF06AD56, radius20));
+        okBtn.setOnClickListener(v -> dialog.dismiss());
+        btnRow.addView(okBtn, new LinearLayout.LayoutParams(0, btnH, 1f));
+        outerCard.addView(btnRow, btnRowLp);
+
+        dialog.setContentView(outerCard);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int dialogWidth = Math.min(Math.round(dm.widthPixels * 0.90f), Math.round(396f * density));
+            window.setLayout(dialogWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
+            window.setGravity(Gravity.CENTER);
+        }
+        dialog.show();
     }
 
     private static View createHairline(Context context, int color, float density) {
@@ -1651,6 +2996,29 @@ final class SettingsMenuHook {
 
     synchronized void uninstall() {
         installed = false;
+        plusMenuHooked = false;
+        Application app = this.registeredApp;
+        Application.ActivityLifecycleCallbacks cb = this.settingsLifecycleCallbacks;
+        this.registeredApp = null;
+        this.settingsLifecycleCallbacks = null;
+        if (app != null && cb != null) {
+            try {
+                app.unregisterActivityLifecycleCallbacks(cb);
+            } catch (Throwable ignored) {
+            }
+        }
+        synchronized (pendingSettingsScans) {
+            for (Map.Entry<View, List<Runnable>> entry : pendingSettingsScans.entrySet()) {
+                View decor = entry.getKey();
+                List<Runnable> runnables = entry.getValue();
+                if (decor != null && runnables != null) {
+                    for (Runnable r : runnables) {
+                        decor.removeCallbacks(r);
+                    }
+                }
+            }
+            pendingSettingsScans.clear();
+        }
         for (XposedInterface.HookHandle handle : handles) {
             try {
                 handle.unhook();

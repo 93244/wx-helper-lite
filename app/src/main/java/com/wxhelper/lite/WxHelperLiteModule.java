@@ -38,6 +38,11 @@ public class WxHelperLiteModule extends XposedModule {
     private static final String KEY_DICE_RPS_MODE = "dice_rps_mode";
     private static final String KEY_DICE_VALUE = "dice_value";
     private static final String KEY_RPS_VALUE = "rps_value";
+    private static final String KEY_BOTTOM_TAB_PURIFY = "bottom_tab_purify_enabled";
+    private static final String KEY_BOTTOM_TAB_HIDE_DISCOVER = "bottom_tab_hide_discover";
+    private static final String KEY_BOTTOM_TAB_HIDE_CONTACTS = "bottom_tab_hide_contacts";
+    private static final String KEY_BOTTOM_TAB_HIDE_ALL = "bottom_tab_hide_all";
+    private static final String KEY_PLUS_MENU_ENTRY = "plus_menu_entry_enabled";
     private static final String ACTION_TOGGLE_CHANGED = "com.wxhelper.lite.ACTION_TOGGLE_CHANGED";
 
     private final AntiRevokeHook antiRevokeHook = new AntiRevokeHook();
@@ -45,12 +50,14 @@ public class WxHelperLiteModule extends XposedModule {
     private final ChatMenuPurifyHook chatMenuPurifyHook = new ChatMenuPurifyHook();
     private final VoiceForwardHook voiceForwardHook = new VoiceForwardHook(antiRevokeHook);
     private final DiceRpsHook diceRpsHook = new DiceRpsHook();
+    private final BottomTabPurifyHook bottomTabPurifyHook = new BottomTabPurifyHook();
     private final SettingsMenuHook settingsMenuHook = new SettingsMenuHook();
     private final AtomicBoolean installed = new AtomicBoolean(false);
     private final AtomicBoolean installInProgress = new AtomicBoolean(false);
     private final AtomicBoolean receiverRegistered = new AtomicBoolean(false);
     private final Object installLock = new Object();
 
+    private volatile boolean plusMenuEntryEnabled = true;
     private volatile XposedInterface.HookHandle attachHandle;
     private volatile XposedInterface.HookHandle onCreateHandle;
     private volatile ClassLoader targetClassLoader;
@@ -204,6 +211,53 @@ public class WxHelperLiteModule extends XposedModule {
         }
 
         @Override
+        public boolean isBottomTabPurifyEnabled() {
+            return bottomTabPurifyHook.isEnabled();
+        }
+
+        @Override
+        public boolean isBottomTabHideDiscover() {
+            return bottomTabPurifyHook.isHideDiscover();
+        }
+
+        @Override
+        public boolean isBottomTabHideContacts() {
+            return bottomTabPurifyHook.isHideContacts();
+        }
+
+        @Override
+        public boolean isBottomTabHideAll() {
+            return bottomTabPurifyHook.isHideAll();
+        }
+
+        @Override
+        public void setBottomTabPurifyConfig(
+                Context context, boolean enabled, boolean hideDiscover, boolean hideContacts, boolean hideAll) {
+            bottomTabPurifyHook.updateConfig(enabled, hideDiscover, hideContacts, hideAll);
+            persistBooleanPref(context, KEY_BOTTOM_TAB_PURIFY, enabled);
+            persistBooleanPref(context, KEY_BOTTOM_TAB_HIDE_DISCOVER, hideDiscover);
+            persistBooleanPref(context, KEY_BOTTOM_TAB_HIDE_CONTACTS, hideContacts);
+            persistBooleanPref(context, KEY_BOTTOM_TAB_HIDE_ALL, hideAll);
+        }
+
+        @Override
+        public String getBottomTabCompactSummary() {
+            return bottomTabPurifyHook.getCompactSummary();
+        }
+
+        @Override
+        public boolean isPlusMenuEntryEnabled() {
+            return plusMenuEntryEnabled;
+        }
+
+        @Override
+        public void setPlusMenuEntryEnabled(Context context, boolean enabled) {
+            plusMenuEntryEnabled = enabled;
+            settingsMenuHook.setPlusMenuEntryEnabled(enabled);
+            persistBooleanPref(context, KEY_PLUS_MENU_ENTRY, enabled);
+        }
+
+        @Override
         public String getDexCacheDiag() {
             return DexCacheStore.getDiagSummary();
         }
@@ -214,12 +268,13 @@ public class WxHelperLiteModule extends XposedModule {
                     + "\n" + snsLongShotHook.getStatusSummary()
                     + "\n" + chatMenuPurifyHook.getStatusSummary()
                     + "\n" + voiceForwardHook.getStatusSummary()
-                    + "\n" + diceRpsHook.getStatusSummary();
+                    + "\n" + diceRpsHook.getStatusSummary()
+                    + "\n" + bottomTabPurifyHook.getStatusSummary();
         }
 
         @Override
         public String getSanitizedDiagSummary() {
-            return "模块版本：1.1.1 (libxposed API 102)\n"
+            return "模块版本：1.2.0 (libxposed API 102)\n"
                     + "当前进程：" + processName + "\n"
                     + "微信版本：" + weChatVersionDesc + "\n"
                     + "DexKit 缓存：" + DexCacheStore.getDiagSummary() + "\n\n"
@@ -227,7 +282,8 @@ public class WxHelperLiteModule extends XposedModule {
                     + "\n" + snsLongShotHook.getSanitizedStatusSummary()
                     + "\n" + chatMenuPurifyHook.getSanitizedStatusSummary()
                     + "\n" + voiceForwardHook.getSanitizedStatusSummary()
-                    + "\n" + diceRpsHook.getSanitizedStatusSummary();
+                    + "\n" + diceRpsHook.getSanitizedStatusSummary()
+                    + "\n" + bottomTabPurifyHook.getSanitizedStatusSummary();
         }
 
         @Override
@@ -329,8 +385,12 @@ public class WxHelperLiteModule extends XposedModule {
         this.targetClassLoader = realCl;
         logWeChatVersion(app);
 
-        if (TARGET_PACKAGE.equals(processName) && !settingsMenuHook.isInstalled()) {
-            settingsMenuHook.install(this, realCl, menuCallback);
+        if (TARGET_PACKAGE.equals(processName)) {
+            if (!settingsMenuHook.isInstalled()) {
+                settingsMenuHook.install(this, realCl, menuCallback);
+            }
+            settingsMenuHook.installLifecycleFallback(this, app, menuCallback);
+            bottomTabPurifyHook.install(app);
         }
 
         if (installed.get()) {
@@ -443,6 +503,13 @@ public class WxHelperLiteModule extends XposedModule {
             diceRpsHook.setMode(sp.getInt(KEY_DICE_RPS_MODE, DiceRpsHook.MODE_DIALOG));
             diceRpsHook.setPresetDice(sp.getInt(KEY_DICE_VALUE, 5));
             diceRpsHook.setPresetRps(sp.getInt(KEY_RPS_VALUE, 1));
+            bottomTabPurifyHook.updateConfig(
+                    sp.getBoolean(KEY_BOTTOM_TAB_PURIFY, false),
+                    sp.getBoolean(KEY_BOTTOM_TAB_HIDE_DISCOVER, true),
+                    sp.getBoolean(KEY_BOTTOM_TAB_HIDE_CONTACTS, false),
+                    sp.getBoolean(KEY_BOTTOM_TAB_HIDE_ALL, false));
+            plusMenuEntryEnabled = sp.getBoolean(KEY_PLUS_MENU_ENTRY, true);
+            settingsMenuHook.setPlusMenuEntryEnabled(plusMenuEntryEnabled);
         } catch (Throwable ignored) {
         }
     }
@@ -633,7 +700,22 @@ public class WxHelperLiteModule extends XposedModule {
     @Override
     public boolean onHotReloading(HotReloadingParam param) {
         param.setSavedInstanceState(new Object[] { targetClassLoader, targetApkPath, processName });
+        uninstallAllHooks();
         return true;
+    }
+
+    private void uninstallAllHooks() {
+        installed.set(false);
+        installInProgress.set(false);
+        releaseLifecycleHooks();
+        unregisterToggleReceiver();
+        settingsMenuHook.uninstall();
+        antiRevokeHook.uninstall();
+        snsLongShotHook.uninstall();
+        chatMenuPurifyHook.uninstall();
+        voiceForwardHook.uninstall();
+        diceRpsHook.uninstall();
+        bottomTabPurifyHook.uninstall();
     }
 
     @Override
@@ -648,16 +730,7 @@ public class WxHelperLiteModule extends XposedModule {
             }
         }
 
-        installed.set(false);
-        installInProgress.set(false);
-        this.attachHandle = null;
-        this.onCreateHandle = null;
-        unregisterToggleReceiver();
-        settingsMenuHook.uninstall();
-        snsLongShotHook.uninstall();
-        chatMenuPurifyHook.uninstall();
-        voiceForwardHook.uninstall();
-        diceRpsHook.uninstall();
+        uninstallAllHooks();
 
         Object saved = param.getSavedInstanceState();
         if (saved instanceof Object[]) {

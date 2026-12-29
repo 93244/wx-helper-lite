@@ -1,7 +1,6 @@
 package com.wxhelper.lite;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
@@ -269,14 +268,13 @@ final class DiceRpsHook {
             return;
         }
         try {
-            new AlertDialog.Builder(activity)
-                    .setTitle("选择猜拳手势")
-                    .setItems(RPS_LABELS, (dialog, which) ->
-                            dispatchSendRps(module, targetMethod, thisObj, argsCopy, which))
-                    .setNeutralButton("随机", (dialog, which) ->
-                            dispatchSendRps(module, targetMethod, thisObj, argsCopy, random.nextInt(3)))
-                    .setNegativeButton("取消", null)
-                    .show();
+            SettingsMenuHook.showRoundedChoiceDialog(
+                    activity,
+                    "选择猜拳手势",
+                    RPS_LABELS,
+                    "随机",
+                    () -> dispatchSendRps(module, targetMethod, thisObj, argsCopy, random.nextInt(3)),
+                    which -> dispatchSendRps(module, targetMethod, thisObj, argsCopy, which));
         } catch (Throwable t) {
             module.log(Log.WARN, TAG, "showMorraPickerDialog failed", t);
             dispatchSendRps(module, targetMethod, thisObj, argsCopy, -1);
@@ -293,14 +291,13 @@ final class DiceRpsHook {
             return;
         }
         try {
-            new AlertDialog.Builder(activity)
-                    .setTitle("选择骰子点数")
-                    .setItems(DICE_LABELS, (dialog, which) ->
-                            dispatchSendDice(module, targetMethod, thisObj, argsCopy, which))
-                    .setNeutralButton("随机", (dialog, which) ->
-                            dispatchSendDice(module, targetMethod, thisObj, argsCopy, random.nextInt(6)))
-                    .setNegativeButton("取消", null)
-                    .show();
+            SettingsMenuHook.showRoundedChoiceDialog(
+                    activity,
+                    "选择骰子点数",
+                    DICE_LABELS,
+                    "随机",
+                    () -> dispatchSendDice(module, targetMethod, thisObj, argsCopy, random.nextInt(6)),
+                    which -> dispatchSendDice(module, targetMethod, thisObj, argsCopy, which));
         } catch (Throwable t) {
             module.log(Log.WARN, TAG, "showDicePickerDialog failed", t);
             dispatchSendDice(module, targetMethod, thisObj, argsCopy, -1);

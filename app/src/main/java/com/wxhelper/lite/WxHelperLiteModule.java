@@ -274,7 +274,7 @@ public class WxHelperLiteModule extends XposedModule {
 
         @Override
         public String getSanitizedDiagSummary() {
-            return "模块版本：1.2.0 (libxposed API 102)\n"
+            return "模块版本：1.2.1 (libxposed API 102)\n"
                     + "当前进程：" + processName + "\n"
                     + "微信版本：" + weChatVersionDesc + "\n"
                     + "DexKit 缓存：" + DexCacheStore.getDiagSummary() + "\n\n"
@@ -386,7 +386,7 @@ public class WxHelperLiteModule extends XposedModule {
         logWeChatVersion(app);
 
         if (TARGET_PACKAGE.equals(processName)) {
-            if (!settingsMenuHook.isInstalled()) {
+            if (!settingsMenuHook.isSettingsClassesHooked()) {
                 settingsMenuHook.install(this, realCl, menuCallback);
             }
             settingsMenuHook.installLifecycleFallback(this, app, menuCallback);
